@@ -14,7 +14,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install test-only validators
-        run: python -m pip install jsonschema PyYAML pypdf reportlab
+        run: python -m pip install jsonschema PyYAML pypdf reportlab mypy
+      - name: Type-check foundation interfaces
+        run: python -m mypy
       - name: Compile and run synthetic regressions
         run: |
           python -m compileall -q scripts tests
