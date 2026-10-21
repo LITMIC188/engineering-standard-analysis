@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/activity_report_request.schema.json",
+  "title": "ESA Activity Report Request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "baseline_runs", "candidate_runs", "output_path"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "baseline_runs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/run"}},
+    "candidate_runs": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/run"}},
+    "output_path": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest_path", "run_id", "software_version", "scope_id", "delivery_endpoint", "cold_run", "evidence_kind", "completed", "completion_evidence_ref"],
+      "properties": {
+        "manifest_path": {"type": "string", "minLength": 1},
+        "run_id": {"type": "string", "minLength": 1},
+        "software_version": {"type": "string", "minLength": 1},
+        "scope_id": {"type": "string", "minLength": 1},
+        "delivery_endpoint": {"type": "string", "minLength": 1},
+        "cold_run": {"type": "boolean"},
+        "evidence_kind": {"enum": ["actual", "test_only"]},
+        "completed": {"type": "boolean"},
+        "completion_evidence_ref": {"type": "string"}
+      }
+    }
+  }
+}

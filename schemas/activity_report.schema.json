@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/activity_report.schema.json",
+  "title": "ESA Activity Reduction Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "evidence_kind", "metrics", "baseline", "candidate", "per_standard", "overlap_disclosure", "category_overlaps", "excluded_costs", "evidence_issues", "limitations"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "status": {"enum": ["reported", "insufficient_evidence"]},
+    "evidence_kind": {"enum": ["actual", "test_only"]},
+    "metrics": {"type": "object", "additionalProperties": false, "required": ["human_hours", "operations"], "properties": {"human_hours": {"$ref": "#/$defs/metric"}, "operations": {"$ref": "#/$defs/metric"}}},
+    "baseline": {"$ref": "#/$defs/totals"},
+    "candidate": {"$ref": "#/$defs/totals"},
+    "per_standard": {"type": "object", "required": ["baseline", "candidate"], "properties": {"baseline": {"type": "object"}, "candidate": {"type": "object"}}},
+    "overlap_disclosure": {"type": "string"},
+    "category_overlaps": {"type": "object", "required": ["baseline", "candidate"], "properties": {"baseline": {"type": "array", "items": {"type": "object"}}, "candidate": {"type": "array", "items": {"type": "object"}}}},
+    "excluded_costs": {"type": "object", "required": ["baseline", "candidate"], "properties": {"baseline": {"$ref": "#/$defs/costs"}, "candidate": {"$ref": "#/$defs/costs"}}},
+    "evidence_issues": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {
+    "metric": {"type": "object", "additionalProperties": false, "required": ["baseline_total", "candidate_total", "reduction", "threshold", "threshold_met", "status"], "properties": {"baseline_total": {"type": "number", "minimum": 0}, "candidate_total": {"type": "number", "minimum": 0}, "reduction": {"type": ["number", "null"]}, "threshold": {"const": 0.7}, "threshold_met": {"type": ["boolean", "null"]}, "status": {"enum": ["calculated", "insufficient_evidence"]}}},
+    "totals": {"type": "object", "required": ["human_seconds", "human_hours", "operations", "costs", "per_standard"], "properties": {"human_seconds": {"type": "number", "minimum": 0}, "human_hours": {"type": "number", "minimum": 0}, "operations": {"type": "integer", "minimum": 0}, "costs": {"$ref": "#/$defs/costs"}, "per_standard": {"type": "object"}}},
+    "costs": {"type": "object", "additionalProperties": false, "required": ["machine_wait", "cache_rerun", "preparation"], "properties": {"machine_wait": {"$ref": "#/$defs/cost"}, "cache_rerun": {"$ref": "#/$defs/cost"}, "preparation": {"$ref": "#/$defs/cost"}}},
+    "cost": {"type": "object", "required": ["hours", "operations"], "properties": {"hours": {"type": "number", "minimum": 0}, "operations": {"type": "integer", "minimum": 0}}}
+  }
+}

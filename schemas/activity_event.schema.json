@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/activity_event.schema.json",
+  "title": "ESA Activity Event",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "job_id", "standard_id", "edition", "software_version", "stage", "run_id", "cold_run", "scope_id", "delivery_endpoint", "actor_id", "category", "start", "end", "operation_count", "evidence_kind"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "event_id": {"type": "string", "minLength": 1},
+    "job_id": {"type": "string", "minLength": 1},
+    "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1},
+    "software_version": {"type": "string", "minLength": 1},
+    "stage": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "cold_run": {"type": "boolean"},
+    "scope_id": {"type": "string", "minLength": 1},
+    "delivery_endpoint": {"type": "string", "minLength": 1},
+    "actor_id": {"type": "string", "minLength": 1},
+    "category": {"enum": ["review", "decision", "entry", "rework", "machine_wait", "cache_rerun", "preparation"]},
+    "start": {"type": "string", "format": "date-time"},
+    "end": {"type": "string", "format": "date-time"},
+    "operation_count": {"type": "integer", "minimum": 0},
+    "evidence_kind": {"enum": ["actual", "test_only"]}
+  }
+}
