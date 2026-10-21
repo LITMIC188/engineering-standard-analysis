@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -21,16 +23,32 @@ fixture = importlib.util.module_from_spec(FIXTURE_SPEC)
 FIXTURE_SPEC.loader.exec_module(fixture)
 
 
-def text_pdf(path: Path) -> bytes:
+def text_pdf(path: Path, first_text: str = "1 Scope") -> bytes:
     from reportlab.pdfgen import canvas
 
     writer = canvas.Canvas(str(path), pagesize=(300, 300))
-    writer.drawString(30, 250, "1 Scope")
+    writer.drawString(30, 250, first_text)
     writer.drawString(30, 220, "This synthetic clause is traceable.")
     writer.showPage()
     writer.drawString(30, 250, "Table 1 — Limits")
     writer.drawString(30, 220, "Maximum: 12 mm")
     writer.showPage()
+    writer.showPage()
+    writer.save()
+    return path.read_bytes()
+
+
+def mixed_image_text_pdf(path: Path) -> bytes:
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+
+    image_data = io.BytesIO()
+    Image.new("RGB", (12, 12), color=(20, 80, 140)).save(image_data, format="PNG")
+    image_data.seek(0)
+    writer = canvas.Canvas(str(path), pagesize=(300, 300))
+    writer.drawString(30, 250, "Visible text beside an image")
+    writer.drawImage(ImageReader(image_data), 30, 80, width=60, height=60)
     writer.showPage()
     writer.save()
     return path.read_bytes()
@@ -141,6 +159,93 @@ class SourceTextCliTests(unittest.TestCase):
             self.invoke(second_request)
             second = json.loads((jobs / "JOB-001" / "source-stages" / "text-002" / "candidates.json").read_text(encoding="utf-8"))
             self.assertEqual([item["block_id"] for item in first["blocks"]], [item["block_id"] for item in second["blocks"]])
+
+    def test_mixed_text_and_image_page_keeps_text_and_marks_unread_image_and_attachments(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source, jobs, preflight_request, _ = fixture.JobPreflightCliTests().prepare(root)
+            mixed_pdf = mixed_image_text_pdf(source)
+            register = subprocess.run(
+                [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "job_preflight.py"), "register", "--request", str(preflight_request)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(register.returncode, 0, register.stdout + register.stderr)
+            request = root / "source-request.json"
+            request.write_text(json.dumps({
+                "schema_version": "1.0", "manifest_path": str(jobs / "JOB-001" / "manifest.json"),
+                "stage_id": "mixed-001", "source_lang": "en", "input_kind": "synthetic",
+            }), encoding="utf-8")
+            stage = jobs / "JOB-001" / "source-stages" / "mixed-001"
+
+            self.invoke(request)
+
+            raw = json.loads((stage / "raw" / "extraction.json").read_text(encoding="utf-8"))
+            candidates = json.loads((stage / "candidates.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["pages"][0]["text"], "Visible text beside an image\n")
+            self.assertIn("image_region_present_unread", raw["pages"][0]["warnings"])
+            self.assertEqual(candidates["blocks"][0]["original_text"], raw["pages"][0]["text"])
+            self.assertIn("embedded_attachments_not_extracted_or_verified", candidates["limitations"])
+            self.assertEqual(raw["attachment_handling"], "not_extracted_or_verified")
+            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), hashlib.sha256(mixed_pdf).hexdigest())
+
+    def test_missing_pypdf_blocks_without_creating_a_stage(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            _, jobs, request, stage, _ = self.prepare_stage(root)
+            environment = dict(os.environ)
+            environment["PYTHONPATH"] = ""
+            environment["PATH"] = ""
+
+            result = subprocess.run(
+                [sys.executable, "-S", "-X", "utf8", str(CLI), "--request", str(request)],
+                cwd=ROOT, env=environment, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            response = json.loads(result.stdout)
+            self.assertEqual(response["status"], "blocked")
+            self.assertEqual(response["code"], "pdf_text_reader_missing")
+            self.assertFalse(stage.exists())
+            self.assertFalse((jobs / "JOB-001" / "source-stages").exists())
+
+    def test_unsafe_stage_id_is_rejected_without_writing_outside_job(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            _, jobs, request, _, _ = self.prepare_stage(root)
+            data = json.loads(request.read_text(encoding="utf-8"))
+            data["stage_id"] = "../escape"
+            request.write_text(json.dumps(data), encoding="utf-8")
+
+            result = self.invoke(request, expected=3)
+
+            self.assertEqual(json.loads(result.stdout)["code"], "invalid_stage_id")
+            self.assertFalse((jobs / "escape").exists())
+            self.assertFalse((jobs / "JOB-001" / "source-stages").exists())
+
+    def test_annex_title_is_an_unverified_inventory_candidate(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source, jobs, preflight_request, _ = fixture.JobPreflightCliTests().prepare(root)
+            pdf_bytes = text_pdf(source, first_text="Annex A (normative)")
+            register = subprocess.run(
+                [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "job_preflight.py"), "register", "--request", str(preflight_request)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(register.returncode, 0, register.stdout + register.stderr)
+            request = root / "annex-request.json"
+            request.write_text(json.dumps({
+                "schema_version": "1.0", "manifest_path": str(jobs / "JOB-001" / "manifest.json"),
+                "stage_id": "annex-001", "source_lang": "en", "input_kind": "synthetic",
+            }), encoding="utf-8")
+
+            self.invoke(request)
+
+            inventory = json.loads((jobs / "JOB-001" / "source-stages" / "annex-001" / "inventory.json").read_text(encoding="utf-8"))
+            candidate = inventory["domains"]["normative_annexes"]["items"][0]
+            self.assertEqual(candidate["status"], "candidate")
+            self.assertIn("Annex A", candidate["label"])
+            self.assertEqual(candidate["source"]["pdf_page"], 1)
+            self.assertEqual(inventory["domains"]["normative_annexes"]["status"], "candidate_scan_only")
 
     def test_registered_source_drift_blocks_replay_without_replacing_stage(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
