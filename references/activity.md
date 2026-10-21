@@ -10,4 +10,6 @@ Core human time includes review, decision, entry, and rework. Intervals are unio
 
 The report calculates human-hour and operation-count reductions independently against a 70% threshold. A zero baseline makes only that metric insufficient. The threshold is arithmetic over supplied logs; completion references and `actual` labels are caller declarations and do not prove work occurred, quality, engineering approval, or qualification. Synthetic tests that label their own data `actual` exercise the software path only and are not real timing evidence.
 
+Threshold decisions use the original interval durations in integer microseconds and operation counts as integers, so an exact 70% reduction meets the threshold while a value even one microsecond below it does not. The displayed reduction remains a ratio, and displayed totals remain in human-hours and operation counts.
+
 Reports are created without replacing different existing content. Use a new output filename after adding evidence. The policy supplied at registration continues to define allowed job directories; a policy is a caller-selected boundary, not proof of production authorization.

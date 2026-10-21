@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -136,19 +136,19 @@ def _instant(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
-def _union_seconds(intervals: list[tuple[datetime, datetime]]) -> float:
+def _union_microseconds(intervals: list[tuple[datetime, datetime]]) -> int:
     if not intervals:
-        return 0.0
+        return 0
     ordered = sorted(intervals)
     start, end = ordered[0]
-    total = 0.0
+    total = 0
     for next_start, next_end in ordered[1:]:
         if next_start <= end:
             end = max(end, next_end)
         else:
-            total += (end - start).total_seconds()
+            total += (end - start) // timedelta(microseconds=1)
             start, end = next_start, next_end
-    return total + (end - start).total_seconds()
+    return total + (end - start) // timedelta(microseconds=1)
 
 
 def _descriptor(item: Any) -> tuple[dict[str, Any], dict[str, Any], tuple[str, ...], list[dict[str, Any]]]:
@@ -233,9 +233,15 @@ def _run_totals(items: list[tuple[dict[str, Any], dict[str, Any], tuple[str, ...
                 if category in core:
                     continue
     for standard_key, by_actor in per_standard_intervals.items():
-        per_standard[standard_key]["human_seconds"] = sum(_union_seconds(value) for value in by_actor.values())
-    seconds = sum(_union_seconds(value) for value in intervals.values())
-    return {"human_seconds": seconds, "human_hours": seconds / 3600, "operations": operations, "costs": costs, "per_standard": per_standard}
+        micros = sum(_union_microseconds(value) for value in by_actor.values())
+        per_standard[standard_key]["human_seconds"] = micros / 1_000_000
+    human_microseconds = sum(_union_microseconds(value) for value in intervals.values())
+    seconds = human_microseconds / 1_000_000
+    return {
+        "human_seconds": seconds, "human_hours": human_microseconds / 3_600_000_000,
+        "operations": operations, "costs": costs, "per_standard": per_standard,
+        "_human_microseconds": human_microseconds,
+    }
 
 
 def _unambiguous_runs(
@@ -252,11 +258,20 @@ def _unambiguous_runs(
     ]
 
 
-def _metric(baseline: float, candidate: float) -> dict[str, Any]:
-    if baseline == 0:
+def _metric(
+    baseline: float | int,
+    candidate: float | int,
+    *,
+    exact_baseline: int | None = None,
+    exact_candidate: int | None = None,
+) -> dict[str, Any]:
+    denominator = baseline if exact_baseline is None else exact_baseline
+    numerator_candidate = candidate if exact_candidate is None else exact_candidate
+    if denominator == 0:
         return {"baseline_total": baseline, "candidate_total": candidate, "reduction": None, "threshold": 0.70, "threshold_met": None, "status": "insufficient_evidence"}
-    reduction = (baseline - candidate) / baseline
-    return {"baseline_total": baseline, "candidate_total": candidate, "reduction": reduction, "threshold": 0.70, "threshold_met": reduction >= 0.70, "status": "calculated"}
+    reduction = (denominator - numerator_candidate) / denominator
+    threshold_met = numerator_candidate * 10 <= denominator * 3
+    return {"baseline_total": baseline, "candidate_total": candidate, "reduction": reduction, "threshold": 0.70, "threshold_met": threshold_met, "status": "calculated"}
 
 
 def _category_overlaps(
@@ -330,8 +345,12 @@ def _report(request_path: Path) -> int:
     baseline_totals, candidate_totals = _run_totals(report_baseline), _run_totals(report_candidate)
     base_hours, candidate_hours = baseline_totals["human_hours"], candidate_totals["human_hours"]
     metrics = {
-        "human_hours": _metric(base_hours, candidate_hours),
-        "operations": _metric(float(baseline_totals["operations"]), float(candidate_totals["operations"])),
+        "human_hours": _metric(
+            base_hours, candidate_hours,
+            exact_baseline=int(baseline_totals["_human_microseconds"]),
+            exact_candidate=int(candidate_totals["_human_microseconds"]),
+        ),
+        "operations": _metric(baseline_totals["operations"], candidate_totals["operations"]),
     }
     global_insufficient = bool(issues or simulated)
     if metrics["human_hours"]["status"] == "insufficient_evidence":
@@ -348,7 +367,8 @@ def _report(request_path: Path) -> int:
     report: dict[str, Any] = {
         "schema_version": "1.0", "status": status,
         "evidence_kind": "test_only" if simulated else "actual", "metrics": metrics,
-        "baseline": baseline_totals, "candidate": candidate_totals,
+        "baseline": {key: value for key, value in baseline_totals.items() if key != "_human_microseconds"},
+        "candidate": {key: value for key, value in candidate_totals.items() if key != "_human_microseconds"},
         "per_standard": {"baseline": baseline_totals["per_standard"], "candidate": candidate_totals["per_standard"]},
         "overlap_disclosure": "Core intervals are unioned by actor across runs and standards; category details are not additive.",
         "category_overlaps": {"baseline": _category_overlaps(report_baseline), "candidate": _category_overlaps(report_candidate)},

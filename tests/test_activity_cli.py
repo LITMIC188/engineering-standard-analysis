@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import subprocess
@@ -117,6 +118,58 @@ class ActivityCliTests(unittest.TestCase):
             entries = (jobs / "JOB-001" / "activities.jsonl").read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(entries), 1)
             self.assertEqual(json.loads(entries[0])["operation_count"], 2)
+
+    def test_report_uses_exact_seventy_percent_threshold_for_hours_and_operations(self) -> None:
+        for candidate_microseconds, expected_met in ((273_300_000, True), (273_300_001, False)):
+            with self.subTest(candidate_microseconds=candidate_microseconds), tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+                root = Path(temporary)
+                helper = preflight_fixture.JobPreflightCliTests()
+                _, jobs, request, _ = helper.prepare(root)
+                helper.invoke("register", "--request", str(request))
+                manifest = jobs / "JOB-001" / "manifest.json"
+                descriptors = []
+                for side, version, duration_microseconds, operations in (
+                    ("baseline", "old", 911_000_000, 10),
+                    ("candidate", "new", candidate_microseconds, 3),
+                ):
+                    run_id = f"{side}-boundary"
+                    start = datetime(2026, 10, 21, 9, 0, tzinfo=timezone.utc)
+                    end = start + timedelta(microseconds=duration_microseconds)
+                    event = {
+                        "schema_version": "1.0", "event_id": f"event-{run_id}", "job_id": "JOB-001",
+                        "standard_id": "SYNTHETIC-STD", "edition": "2026-test", "software_version": version,
+                        "stage": "review", "run_id": run_id, "cold_run": True, "scope_id": "full",
+                        "delivery_endpoint": "draft", "actor_id": "reviewer-1", "category": "review",
+                        "start": start.isoformat(), "end": end.isoformat(),
+                        "operation_count": operations, "evidence_kind": "actual",
+                    }
+                    event_path = root / f"{run_id}.json"
+                    event_path.write_text(json.dumps(event), encoding="utf-8")
+                    self.invoke("record", "--manifest", str(manifest), "--event", str(event_path))
+                    descriptors.append({
+                        "manifest_path": str(manifest), "run_id": run_id, "software_version": version,
+                        "scope_id": "full", "delivery_endpoint": "draft", "cold_run": True,
+                        "evidence_kind": "actual", "completed": True,
+                        "completion_evidence_ref": f"local:{run_id}",
+                    })
+                output = jobs / "JOB-001" / "threshold-report.json"
+                report_request = root / "report-request.json"
+                report_request.write_text(json.dumps({
+                    "schema_version": "1.0", "baseline_runs": [descriptors[0]],
+                    "candidate_runs": [descriptors[1]], "output_path": str(output),
+                }), encoding="utf-8")
+
+                self.invoke("report", "--request", str(report_request))
+
+                report = json.loads(output.read_text(encoding="utf-8"))
+                human_hours = report["metrics"]["human_hours"]
+                operations_metric = report["metrics"]["operations"]
+                self.assertAlmostEqual(report["baseline"]["human_hours"], 911 / 3600)
+                self.assertAlmostEqual(report["candidate"]["human_hours"], candidate_microseconds / 3_600_000_000)
+                self.assertEqual(human_hours["threshold_met"], expected_met)
+                self.assertEqual(operations_metric["threshold_met"], True)
+                self.assertEqual(operations_metric["reduction"], 0.7)
+                self.assertEqual(human_hours["reduction"] >= 0.7, expected_met)
 
     def test_report_compares_actual_cold_runs_from_complete_descriptors(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
