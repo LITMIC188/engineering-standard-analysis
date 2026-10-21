@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/job_manifest.schema.json",
+  "title": "ESA registered job manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "duplicate_input", "duplicate_job_ids", "standard_id", "edition", "source_pdf", "source_sha256", "physical_pages", "policy_path", "policy_sha256", "job_dir", "request_fingerprint", "status"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "duplicate_input": {"type": "boolean"},
+    "duplicate_job_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1},
+    "source_pdf": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "physical_pages": {"type": ["integer", "null"], "minimum": 1},
+    "policy_path": {"type": "string", "minLength": 1},
+    "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "job_dir": {"type": "string", "minLength": 1},
+    "request_fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "status": {"enum": ["ready", "blocked"]}
+  }
+}

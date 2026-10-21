@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/job_capabilities.schema.json",
+  "title": "ESA local preflight capabilities",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "pdf_readers", "page_count_method", "ocr_executed", "network_performed"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "pdf_readers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["component", "available", "status"],
+        "properties": {
+          "component": {"enum": ["pypdf", "pdfinfo"]},
+          "available": {"type": "boolean"},
+          "status": {"enum": ["ok", "missing", "failed"]}
+        }
+      }
+    },
+    "page_count_method": {"enum": ["pypdf", "pdfinfo", null]},
+    "ocr_executed": {"const": false},
+    "network_performed": {"const": false}
+  }
+}

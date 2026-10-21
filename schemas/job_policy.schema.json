@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/job_policy.schema.json",
+  "title": "ESA job path policy",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_roots", "review_vault_roots", "production_roots"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "job_roots": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "review_vault_roots": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "production_roots": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}, "uniqueItems": true}
+  }
+}

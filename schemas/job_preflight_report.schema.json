@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/job_preflight_report.schema.json",
+  "title": "ESA preflight report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "code", "next_steps", "output_files", "input_sha256_before", "input_sha256_after", "input_unchanged", "artifact_sha256", "report_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "status": {"enum": ["ready", "blocked"]},
+    "code": {"type": "string", "minLength": 1},
+    "next_steps": {"type": "array", "items": {"type": "string"}},
+    "output_files": {"const": ["manifest.json", "capabilities.json", "preflight-report.json"]},
+    "input_sha256_before": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_sha256_after": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_unchanged": {"type": "boolean"},
+    "artifact_sha256": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest.json", "capabilities.json"],
+      "properties": {
+        "manifest.json": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "capabilities.json": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "report_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

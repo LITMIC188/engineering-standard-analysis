@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/job_preflight_request.schema.json",
+  "title": "ESA job preflight request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "standard_id", "edition", "source_pdf", "job_root", "policy_path"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "job_id": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
+    "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1},
+    "source_pdf": {"type": "string", "minLength": 1},
+    "job_root": {"type": "string", "minLength": 1},
+    "policy_path": {"type": "string", "minLength": 1}
+  }
+}
