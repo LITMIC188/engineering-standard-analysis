@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_ocr_backend_run.schema.json",
+  "title": "ESA recorded local OCR execution",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "backend_kind", "execution_kind", "component", "component_version", "adapter_sha256", "worker_sha256", "source_sha256", "model_sha256", "renderer", "pages", "output_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "backend_kind": {"enum": ["rapidocr_onnxruntime", "controlled_test"]},
+    "execution_kind": {"enum": ["actual_local", "controlled_test"]}, "component": {"type": "string"}, "component_version": {"type": "string"},
+    "adapter_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "model_sha256": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+    "renderer": {"type": "object", "additionalProperties": true, "required": ["executable", "dpi", "exit_code"], "properties": {"executable": {"type": "string"}, "dpi": {"type": "integer"}, "exit_code": {"type": "integer"}}},
+    "pages": {"type": "array", "items": {"type": "object", "additionalProperties": true, "required": ["page", "status", "image_path", "image_sha256", "block_ids"], "properties": {"page": {"type": "integer"}, "status": {"enum": ["ok", "empty", "failed"]}, "image_path": {"type": "string"}, "image_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "block_ids": {"type": "array", "items": {"type": "string"}}}}},
+    "output_sha256": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+  }
+}

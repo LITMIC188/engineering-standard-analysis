@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_ocr_request.schema.json",
+  "title": "ESA source OCR CLI request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "backend_config_path", "input_kind"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "backend_config_path": {"type": "string", "minLength": 1},
+    "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "source_lang": {"type": "string", "minLength": 1},
+    "render_dpi": {"type": "integer", "minimum": 72, "maximum": 300},
+    "minimum_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 1800}
+  }
+}

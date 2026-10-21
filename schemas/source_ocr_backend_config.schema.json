@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_ocr_backend_config.schema.json",
+  "title": "ESA local OCR backend configuration",
+  "oneOf": [
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "backend_kind", "python_executable", "renderer_executable", "models"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "backend_kind": {"const": "rapidocr_onnxruntime"},
+        "python_executable": {"type": "string", "minLength": 1}, "renderer_executable": {"type": "string", "minLength": 1},
+        "models": {"type": "object", "additionalProperties": false, "required": ["det", "cls", "rec"], "properties": {
+          "det": {"$ref": "#/$defs/model"}, "cls": {"$ref": "#/$defs/model"}, "rec": {"$ref": "#/$defs/model"}
+        }}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "backend_kind", "python_executable", "renderer_executable", "renderer_arguments", "worker_command", "models"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "backend_kind": {"const": "controlled_test"},
+        "python_executable": {"type": "string", "minLength": 1}, "renderer_executable": {"type": "string", "minLength": 1},
+        "renderer_arguments": {"type": "array", "items": {"type": "string"}},
+        "worker_command": {"type": "array", "minItems": 1, "items": {"type": "string"}}, "models": {"const": {}}
+      }
+    }
+  ],
+  "$defs": {"model": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+}
