@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_candidates.schema.json",
+  "title": "ESA unreviewed source candidates",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source", "input_kind", "producer", "pages", "blocks", "limitations", "review_status", "source_complete"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string"},
+    "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "standard_id": {"type": "string"}, "edition": {"type": "string"},
+    "source": {"type": "object", "additionalProperties": false, "required": ["file", "sha256", "physical_pages"], "properties": {"file": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "physical_pages": {"type": "integer", "minimum": 1}}},
+    "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "producer": {"type": "object", "additionalProperties": false, "required": ["kind", "component", "component_version", "execution_kind"], "properties": {"kind": {"const": "text"}, "component": {"const": "pypdf"}, "component_version": {"type": "string"}, "execution_kind": {"enum": ["actual_local", "controlled_test"]}}},
+    "pages": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["pdf_page", "block_ids", "text_status", "warnings"], "properties": {"pdf_page": {"type": "integer", "minimum": 1}, "block_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}, "text_status": {"enum": ["extracted", "empty"]}, "warnings": {"type": "array", "items": {"type": "string"}}, "image_path": {"type": "string"}, "image_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+    "blocks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "kind", "original_text", "source_lang", "read_order", "source", "quality_status", "evidence_refs"], "properties": {"block_id": {"type": "string", "pattern": "^B-[0-9a-f]{20}$"}, "kind": {"const": "text"}, "original_text": {"type": "string", "minLength": 1}, "source_lang": {"type": "string"}, "read_order": {"type": "integer", "minimum": 1}, "source": {"type": "object", "additionalProperties": false, "required": ["file", "sha256", "pdf_page", "page_kind", "locator", "bbox"], "properties": {"file": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "pdf_page": {"type": "integer", "minimum": 1}, "page_kind": {"const": "pdf"}, "locator": {"type": "string"}, "bbox": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}}, "quality_status": {"const": "candidate_unreviewed"}, "evidence_refs": {"type": "array", "items": {"type": "string"}}}}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "review_status": {"const": "unreviewed"}, "source_complete": {"const": false}
+  }
+}

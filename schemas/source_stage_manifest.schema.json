@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_stage_manifest.schema.json",
+  "title": "ESA source stage commit manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "stage_type", "job_id", "input_identity", "stage_id", "source_sha256", "request_sha256", "inputs", "status", "outputs", "manifest_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "stage_type": {"type": "string"}, "job_id": {"type": "string"},
+    "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "stage_id": {"type": "string"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "inputs": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["role", "path", "sha256"], "properties": {"role": {"type": "string"}, "path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+    "status": {"enum": ["complete", "blocked"]},
+    "outputs": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+    "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

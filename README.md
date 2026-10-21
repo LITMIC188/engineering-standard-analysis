@@ -20,6 +20,7 @@ Python 标准库支持文本/CSV/DOCX/XLSX和自有 JSON 格式发布文件。�
 ## 运行说明
 
 - [本地运行与证据契约](references/runtime-contract.md)：旧入口、原子引用、多段方案来源、审查组、引用闭环、版本映射及显式迁移。
+- [登记 PDF 文本候选](references/source-candidates.md)：V2.5 #3 的 JSON CLI、阶段清单、来源定位、哈希校验及草案状态。
 - [作业登记与预检接口](references/job-preflight.md)：V2.5 独立 CLI、路径策略、登记状态、输出哈希及下游清单校验入口。
 - [活动记录与减负报告](references/activity.md)：人工区间、操作计数、独立成本和证据充分性规则。
 - [原文流水线](references/source-pipeline.md)：OCR候选、几何布局、标题注册、完整性清单、冻结及全文交付。

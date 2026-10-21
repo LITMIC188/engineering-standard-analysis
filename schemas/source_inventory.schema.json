@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_inventory.schema.json",
+  "title": "ESA source candidate inventory",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source_sha256", "domains"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "domains": {"type": "object", "additionalProperties": false, "required": ["pages", "chapters", "normative_annexes", "tables", "figures", "references"], "properties": {
+      "pages": {"$ref": "#/$defs/domain"}, "chapters": {"$ref": "#/$defs/domain"}, "normative_annexes": {"$ref": "#/$defs/domain"}, "tables": {"$ref": "#/$defs/domain"}, "figures": {"$ref": "#/$defs/domain"}, "references": {"$ref": "#/$defs/domain"}
+    }}
+  },
+  "$defs": {"domain": {"type": "object", "additionalProperties": false, "required": ["status", "items"], "properties": {"status": {"enum": ["unknown", "candidate_scan_only"]}, "items": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["item_id", "kind", "label", "source", "status", "evidence_refs"], "properties": {"item_id": {"type": "string", "pattern": "^I-[0-9a-f]{20}$"}, "kind": {"type": "string"}, "label": {"type": "string"}, "source": {"type": "object", "additionalProperties": false, "required": ["file", "sha256", "pdf_page", "block_ids"], "properties": {"file": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "pdf_page": {"type": ["integer", "null"], "minimum": 1}, "block_ids": {"type": "array", "items": {"type": "string"}}}}, "status": {"enum": ["candidate", "unknown"]}, "evidence_refs": {"type": "array", "items": {"type": "string"}}}}}}}}
+}

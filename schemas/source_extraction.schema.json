@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_extraction.schema.json",
+  "title": "ESA raw text extraction",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "source_sha256", "extraction_method", "attachment_handling", "pages"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "extraction_method": {"type": "object", "additionalProperties": false, "required": ["component", "component_version", "kind"], "properties": {"component": {"const": "pypdf"}, "component_version": {"type": "string"}, "kind": {"const": "text"}}},
+    "attachment_handling": {"const": "not_extracted_or_verified"},
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pdf_page", "text", "text_status", "warnings"],
+        "properties": {
+          "pdf_page": {"type": "integer", "minimum": 1},
+          "text": {"type": "string"},
+          "text_status": {"enum": ["extracted", "empty"]},
+          "warnings": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    }
+  }
+}
