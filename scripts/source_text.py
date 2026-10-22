@@ -105,10 +105,11 @@ def _build_inventory(manifest: dict[str, Any], pages: list[dict[str, Any]], bloc
         for block in page_blocks:
             block_source = {"file": source_file, "sha256": source_sha, "pdf_page": page_no, "block_ids": [block["block_id"]]}
             lines = [line.strip() for line in text.splitlines() if line.strip()]
-            if re.match(r"^(?:\d+(?:\.\d+)*\s+\S|(?:chapter|section)\s+\S)", str(block["original_text"]), re.I):
-                for line in lines:
-                    if re.match(r"^(?:\d+(?:\.\d+)*\s+\S|(?:chapter|section)\s+\S)", line, re.I):
-                        detected["chapters"].append((line, block_source))
+            chapter_pattern = re.compile(r"^(?:\d+(?:\.\d+)*\s+\S|(?:chapter|section)\s+\S)", re.I)
+            for line in str(block["original_text"]).splitlines():
+                candidate = line.strip()
+                if candidate and chapter_pattern.match(candidate):
+                    detected["chapters"].append((candidate, block_source))
             if re.search(r"\b(?:appendix|annex)\s+[A-Z0-9]+", text, re.I):
                 detected["normative_annexes"].append((next((line for line in lines if re.search(r"\b(?:appendix|annex)\s+[A-Z0-9]+", line, re.I)), "Annex or appendix candidate"), block_source))
             for line in lines:

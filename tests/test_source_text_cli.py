@@ -54,6 +54,32 @@ def mixed_image_text_pdf(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def preface_then_chapters_pdf(path: Path) -> bytes:
+    content = b"BT /F1 12 Tf 30 250 Td (Preface paragraph) Tj 0 -30 Td (1 Scope) Tj 0 -30 Td (2 Requirements) Tj ET\n"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode("ascii") + b" >>\nstream\n" + content + b"endstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref_offset = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+    )
+    path.write_bytes(pdf)
+    return bytes(pdf)
+
+
 class SourceTextCliTests(unittest.TestCase):
     def prepare_stage(self, root: Path, source_lang: str = "en", stage_id: str = "text-001") -> tuple[Path, Path, Path, Path, bytes]:
         source, jobs, preflight_request, _ = fixture.JobPreflightCliTests().prepare(root)
@@ -246,6 +272,35 @@ class SourceTextCliTests(unittest.TestCase):
             self.assertIn("Annex A", candidate["label"])
             self.assertEqual(candidate["source"]["pdf_page"], 1)
             self.assertEqual(inventory["domains"]["normative_annexes"]["status"], "candidate_scan_only")
+
+    def test_chapter_titles_after_preface_are_inventory_candidates_with_page_and_block_location(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            source, jobs, preflight_request, _ = fixture.JobPreflightCliTests().prepare(root)
+            pdf_bytes = preface_then_chapters_pdf(source)
+            register = subprocess.run(
+                [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "job_preflight.py"), "register", "--request", str(preflight_request)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(register.returncode, 0, register.stdout + register.stderr)
+            request = root / "chapters-request.json"
+            request.write_text(json.dumps({
+                "schema_version": "1.0", "manifest_path": str(jobs / "JOB-001" / "manifest.json"),
+                "stage_id": "chapters-001", "source_lang": "en", "input_kind": "synthetic",
+            }), encoding="utf-8")
+
+            self.invoke(request)
+
+            stage = jobs / "JOB-001" / "source-stages" / "chapters-001"
+            candidates = json.loads((stage / "candidates.json").read_text(encoding="utf-8"))
+            inventory = json.loads((stage / "inventory.json").read_text(encoding="utf-8"))
+            self.assertEqual(candidates["blocks"][0]["original_text"], "Preface paragraph\n1 Scope\n2 Requirements")
+            chapter_items = inventory["domains"]["chapters"]["items"]
+            self.assertEqual([item["label"] for item in chapter_items], ["1 Scope", "2 Requirements"])
+            self.assertTrue(all(item["source"]["pdf_page"] == 1 for item in chapter_items))
+            self.assertTrue(all(item["source"]["block_ids"] == [candidates["blocks"][0]["block_id"]] for item in chapter_items))
+            self.assertEqual(inventory["domains"]["chapters"]["status"], "candidate_scan_only")
+            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), hashlib.sha256(pdf_bytes).hexdigest())
 
     def test_registered_source_drift_blocks_replay_without_replacing_stage(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
