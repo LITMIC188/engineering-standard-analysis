@@ -74,7 +74,7 @@ def _dependency_hashes(candidate_manifest_path: Path, review_manifest_path: Path
 
 
 def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_manifest_path: Path,
-                    job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Path]]:
+                    job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Path], list[dict[str, Any]]]:
     candidate_path = resolve_local_path(str(candidate_manifest_path), require_exists=True)
     review_path = resolve_local_path(str(review_manifest_path), require_exists=True)
     candidate_stage = validate_stage(candidate_path)
@@ -92,6 +92,7 @@ def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_m
             or candidate_record.get("source_sha256") != job.get("source_sha256")):
         raise ContractError("candidate_identity_mismatch", "Candidate identity does not match the registered standard version and source.")
     candidates["stage_id"] = candidate_record.get("stage_id")
+    candidate_contexts = [candidates]
     review = load_review_stage(review_path)
     review_record = review["manifest"]
     if not _same_identity(review["coverage_report"], job) or review_record.get("job_id") != job.get("job_id") or review_record.get("input_identity") != job.get("input_identity") or review_record.get("source_sha256") != job.get("source_sha256"):
@@ -102,6 +103,22 @@ def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_m
         raise ContractError("review_candidate_mismatch", "The review stage is not bound to the requested candidate stage.")
     if "expected_inventory" not in roles:
         raise ContractError("review_inputs_missing", "Review stage does not bind its expected inventory.")
+    second_manifest = roles.get("second_candidate_stage_manifest")
+    if isinstance(second_manifest, str):
+        second_stage = validate_stage(resolve_local_path(second_manifest, require_exists=True))
+        second_record = second_stage["manifest"]
+        second_outputs = second_stage["output_paths"]
+        if second_record.get("stage_type") not in {"source_text", "source_ocr"} or "candidates.json" not in second_outputs:
+            raise ContractError("wrong_candidate_stage", "Second reviewed candidate must be a committed source_text or source_ocr stage.")
+        secondary = load_json(second_outputs["candidates.json"])
+        secondary_source = secondary.get("source", {})
+        if (not all(secondary.get(key) == job.get(key) for key in ("job_id", "input_identity", "standard_id", "edition"))
+                or not isinstance(secondary_source, dict) or secondary_source.get("sha256") != job.get("source_sha256")
+                or second_record.get("job_id") != job.get("job_id") or second_record.get("input_identity") != job.get("input_identity")
+                or second_record.get("source_sha256") != job.get("source_sha256")):
+            raise ContractError("candidate_identity_mismatch", "Second candidate identity does not match the registered standard version and source.")
+        secondary["stage_id"] = second_record.get("stage_id")
+        candidate_contexts.append(secondary)
     inventory = load_json(resolve_local_path(str(roles["expected_inventory"]), require_exists=True))
     if not _same_identity(inventory, job):
         raise ContractError("expected_inventory_identity_mismatch", "Expected inventory does not match the registered source identity.")
@@ -110,7 +127,7 @@ def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_m
         risk_map = load_json(resolve_local_path(str(roles["risk_map"]), require_exists=True))
         if risk_map.get("schema_version") != "1.0" or risk_map.get("source_sha256") != job.get("source_sha256") or not isinstance(risk_map.get("blocks"), list):
             raise ContractError("risk_map_invalid", "Bound risk map has an invalid schema or source identity.")
-    return candidates, inventory, review, risk_map or {"blocks": []}, candidate_stage["output_paths"]
+    return candidates, inventory, review, risk_map or {"blocks": []}, candidate_stage["output_paths"], candidate_contexts
 
 
 def _source_scope(candidate: dict[str, Any], inventory: dict[str, Any]) -> tuple[set[str], set[str]]:
@@ -139,7 +156,8 @@ def _source_scope(candidate: dict[str, Any], inventory: dict[str, Any]) -> tuple
 
 
 def _decision(job: dict[str, Any], candidates: dict[str, Any], inventory: dict[str, Any], review: dict[str, Any],
-              risk_map: dict[str, Any], dependencies: dict[str, str], *, allow_controlled_test: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+              risk_map: dict[str, Any], dependencies: dict[str, str], candidate_contexts: list[dict[str, Any]],
+              *, allow_controlled_test: bool) -> tuple[dict[str, Any], dict[str, Any]]:
     all_blocks, in_scope = _source_scope(candidates, inventory)
     block_pages = {block["block_id"]: block.get("source", {}).get("pdf_page") for block in candidates.get("blocks", []) if isinstance(block, dict)}
     blocked: dict[str, list[dict[str, str]]] = {block_id: [] for block_id in all_blocks}
@@ -155,17 +173,21 @@ def _decision(job: dict[str, Any], candidates: dict[str, Any], inventory: dict[s
         else:
             global_reasons.append({"code": code, "reason": reason})
 
-    if candidates.get("input_kind") not in {"synthetic", "user_provided"}:
+    input_kinds = {item.get("input_kind") for item in candidate_contexts}
+    input_kind = candidates.get("input_kind")
+    if len(input_kinds) != 1 or input_kind not in {"synthetic", "user_provided"}:
         block("Candidate input kind is missing or invalid.", "input_kind_unknown", set())
-    producer = candidates.get("producer", {})
-    execution = producer.get("execution_kind") if isinstance(producer, dict) else None
+    executions = {item.get("producer", {}).get("execution_kind") for item in candidate_contexts
+                  if isinstance(item.get("producer"), dict)}
+    execution = "controlled_test" if "controlled_test" in executions else (
+        "actual_local" if executions == {"actual_local"} else None)
+    if input_kind == "user_provided" and "controlled_test" in executions:
+        block("A user-provided source context cannot include any controlled_test candidate.", "controlled_test_forbidden", set())
     if execution == "controlled_test":
         if candidates.get("input_kind") != "synthetic" or not allow_controlled_test:
             block("Controlled test candidates require synthetic input and explicit test-draft consumption.", "controlled_test_not_authorized", set())
     elif execution != "actual_local":
         block("Candidate execution evidence is not a verified local run.", "execution_evidence_unknown", set())
-    if candidates.get("input_kind") == "user_provided" and execution == "controlled_test":
-        block("Controlled test results cannot be consumed with user-provided input.", "controlled_test_forbidden", set())
 
     page_records = candidates.get("pages", [])
     registered_pages = job.get("physical_pages")
@@ -192,14 +214,19 @@ def _decision(job: dict[str, Any], candidates: dict[str, Any], inventory: dict[s
     for card in cards_doc.get("cards", []):
         if not isinstance(card, dict) or card.get("status") != "open":
             continue
-        affected = set(card.get("affected_block_ids", []))
+        referenced_ids = set(card.get("affected_block_ids", []))
+        page_locations: set[int] = set()
         for location in card.get("source_locations", []):
             if isinstance(location, dict):
-                affected.update(location.get("block_ids", []))
+                referenced_ids.update(location.get("block_ids", []))
                 page_no = location.get("pdf_page")
                 if isinstance(page_no, int):
-                    affected.update(block_id for block_id, number in block_pages.items() if number == page_no)
+                    page_locations.add(page_no)
         category = str(card.get("category", "open_review_card"))
+        affected = referenced_ids & all_blocks
+        unknown_ids = referenced_ids - all_blocks
+        if not affected and (unknown_ids or page_locations):
+            affected = {block_id for block_id, number in block_pages.items() if number in page_locations}
         if category in GLOBAL_CARDS or not affected:
             block(f"Open review card {card.get('card_id')} ({category}) leaves global source scope unresolved.",
                   "global_open_review_card", set())
@@ -264,9 +291,9 @@ def _advance(request_path: Path) -> int:
         response_code = "idempotent" if machine_state == "pass" else f"idempotent_{machine_state}"
         return _response(response_status, response_code, output_files=sorted([*outputs, "stage-manifest.json"]),
                          ready_for_draft=saved_draft.get("ready_for_draft", []))
-    candidates, inventory, review, risk_map, candidate_outputs = _review_context(manifest_path, candidate_path, review_path, job)
+    candidates, inventory, review, risk_map, candidate_outputs, candidate_contexts = _review_context(manifest_path, candidate_path, review_path, job)
     dependencies = _dependency_hashes(candidate_path, review_path)
-    snapshot, draft = _decision(job, candidates, inventory, review, risk_map, dependencies,
+    snapshot, draft = _decision(job, candidates, inventory, review, risk_map, dependencies, candidate_contexts,
                                 allow_controlled_test=request["allow_controlled_test"])
     inputs = artifact_inputs(manifest_path, registration)
     inputs.extend([{"role": "candidate_stage_manifest", "path": str(candidate_path), "sha256": hash_file(candidate_path)},
@@ -324,9 +351,9 @@ def _recompute_committed(manifest_path: Path, stage_path: Path, job: dict[str, A
     replay_hash = request_sha256(replay_request)
     if replay_hash != record.get("request_sha256") or (expected_request_hash is not None and replay_hash != expected_request_hash):
         raise ContractError("advance_request_hash_mismatch", "Committed controlled-test policy does not match the advance request identity.")
-    candidates, inventory, review, risk_map, _ = _review_context(manifest_path, Path(candidate_path), Path(review_path), job)
+    candidates, inventory, review, risk_map, _, candidate_contexts = _review_context(manifest_path, Path(candidate_path), Path(review_path), job)
     dependencies = _dependency_hashes(Path(candidate_path), Path(review_path))
-    snapshot, draft = _decision(job, candidates, inventory, review, risk_map, dependencies,
+    snapshot, draft = _decision(job, candidates, inventory, review, risk_map, dependencies, candidate_contexts,
                                 allow_controlled_test=allow_controlled_test)
     expected = {"machine-snapshot.json": canonical_json(snapshot), "draft-input.json": canonical_json(draft)}
     for name, contents in expected.items():

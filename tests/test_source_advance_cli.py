@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,10 @@ class SourceAdvanceCliTests(unittest.TestCase):
                          risk_tier: str | None = "ordinary", include_annex: bool = False,
                          second_page: bool = False, miss_annex: bool = False,
                          execution_kind: str = "actual_local", omit_candidate_page: int | None = None,
-                         page_only_scope: bool = False) -> tuple[Path, Path, Path, dict]:
+                         page_only_scope: bool = False, input_kind: str = "synthetic",
+                         second_execution_kind: str | None = None,
+                         second_input_kind: str | None = None,
+                         second_split_first_block: bool = False) -> tuple[Path, Path, Path, dict]:
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("source_advance_preflight_fixture", ROOT / "tests" / "test_job_preflight_cli.py")
@@ -63,13 +67,44 @@ class SourceAdvanceCliTests(unittest.TestCase):
         manifest = jobs / "JOB-001" / "manifest.json"
         source_request = root / "text-request.json"
         source_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
-            "stage_id": "text-001", "source_lang": "en", "input_kind": "synthetic"}), encoding="utf-8")
+            "stage_id": "text-001", "source_lang": "en", "input_kind": input_kind}), encoding="utf-8")
         extracted = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "source_text.py"),
                                      "--request", str(source_request)], cwd=ROOT,
                                     capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(extracted.returncode, 0, extracted.stdout + extracted.stderr)
         candidate_stage = jobs / "JOB-001" / "source-stages" / "text-001"
         candidate = json.loads((candidate_stage / "candidates.json").read_text(encoding="utf-8"))
+        second_manifest_path: Path | None = None
+        if second_execution_kind is not None:
+            second_stage = candidate_stage.parent / "text-secondary"
+            shutil.copytree(candidate_stage, second_stage)
+            second_candidate_path = second_stage / "candidates.json"
+            second_candidate = json.loads(second_candidate_path.read_text(encoding="utf-8"))
+            second_candidate["producer"]["execution_kind"] = second_execution_kind
+            if second_input_kind is not None:
+                second_candidate["input_kind"] = second_input_kind
+            if second_split_first_block:
+                original = second_candidate["blocks"][0]
+                lines = [line for line in original["original_text"].splitlines() if line.strip()]
+                original["original_text"] = lines[0]
+                extra = json.loads(json.dumps(original))
+                extra["block_id"] = "B-" + hashlib.sha256((original["block_id"] + "-secondary-split").encode("utf-8")).hexdigest()[:20]
+                extra["read_order"] = 2
+                extra["original_text"] = "\n".join(lines[1:])
+                second_candidate["blocks"].append(extra)
+                for page in second_candidate["pages"]:
+                    if page["pdf_page"] == original["source"]["pdf_page"]:
+                        page["block_ids"].append(extra["block_id"])
+            second_candidate_path.write_text(json.dumps(second_candidate, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            second_manifest_path = second_stage / "stage-manifest.json"
+            second_record = json.loads(second_manifest_path.read_text(encoding="utf-8"))
+            second_record["stage_id"] = "text-secondary"
+            for output in second_record["outputs"]:
+                output["sha256"] = hashlib.sha256((second_stage / output["path"]).read_bytes()).hexdigest()
+            unsigned = {key: value for key, value in second_record.items() if key != "manifest_sha256"}
+            encoded = json.dumps(unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+            second_record["manifest_sha256"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            second_manifest_path.write_text(json.dumps(second_record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
         if execution_kind != "actual_local" or omit_candidate_page is not None:
             if execution_kind != "actual_local":
                 candidate["producer"]["execution_kind"] = execution_kind
@@ -119,9 +154,12 @@ class SourceAdvanceCliTests(unittest.TestCase):
             "rationale": "synthetic routing fixture"} for block in candidate["blocks"]]
         risk_path.write_text(json.dumps({"schema_version": "1.0", "source_sha256": source_sha, "blocks": risk_blocks}), encoding="utf-8")
         review_request = root / "review-request.json"
-        review_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest), "stage_id": "review-001",
+        review_request_value = {"schema_version": "1.0", "manifest_path": str(manifest), "stage_id": "review-001",
             "candidate_stage_manifest_path": str(candidate_stage / "stage-manifest.json"), "expected_inventory_path": str(expected_path),
-            "risk_map_path": str(risk_path)}), encoding="utf-8")
+            "risk_map_path": str(risk_path)}
+        if second_manifest_path is not None:
+            review_request_value["second_candidate_stage_manifest_path"] = str(second_manifest_path)
+        review_request.write_text(json.dumps(review_request_value), encoding="utf-8")
         reviewed = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "source_review.py"),
                                    "--request", str(review_request)], cwd=ROOT,
                                   capture_output=True, text=True, encoding="utf-8", check=False)
@@ -255,6 +293,45 @@ class SourceAdvanceCliTests(unittest.TestCase):
             _, allowed_validation = self.invoke(["validate", "--request", str(explicit_validation)], 0)
             self.assertEqual(allowed_validation["ready_for_draft"], draft["ready_for_draft"])
             self.assertEqual(draft["ready_for_draft"], [block["block_id"] for block in candidate["blocks"]])
+
+    def test_secondary_controlled_candidate_controls_test_only_and_explicit_authorization(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, review_manifest, candidate = self.prepare_pipeline(
+                root, second_execution_kind="controlled_test")
+            blocked_stage, blocked_response = self.advance(root, manifest, candidate_manifest, review_manifest,
+                                                           stage_id="advance-secondary-default", expected=2)
+            blocked_snapshot = json.loads((blocked_stage / "machine-snapshot.json").read_text(encoding="utf-8"))
+            blocked_draft = json.loads((blocked_stage / "draft-input.json").read_text(encoding="utf-8"))
+            self.assertEqual(blocked_response["status"], "blocked")
+            self.assertEqual(blocked_snapshot["execution_kind"], "controlled_test")
+            self.assertEqual(blocked_draft["execution_kind"], "controlled_test")
+            self.assertTrue(blocked_draft["test_only"])
+            self.assertEqual(blocked_draft["ready_for_draft"], [])
+            allowed_stage, allowed_response = self.advance(root, manifest, candidate_manifest, review_manifest,
+                                                           stage_id="advance-secondary-explicit", allow_controlled_test=True)
+            allowed_draft = json.loads((allowed_stage / "draft-input.json").read_text(encoding="utf-8"))
+            self.assertEqual(allowed_response["status"], "complete")
+            self.assertTrue(allowed_draft["test_only"])
+            self.assertEqual(allowed_draft["ready_for_draft"], [block["block_id"] for block in candidate["blocks"]])
+
+    def test_secondary_controlled_alignment_card_stays_page_local_for_authorized_test_draft(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, review_manifest, candidate = self.prepare_pipeline(
+                root, second_page=True, second_execution_kind="controlled_test", second_split_first_block=True)
+            stage, response = self.advance(root, manifest, candidate_manifest, review_manifest,
+                                           stage_id="advance-secondary-partial", allow_controlled_test=True)
+            snapshot = json.loads((stage / "machine-snapshot.json").read_text(encoding="utf-8"))
+            draft = json.loads((stage / "draft-input.json").read_text(encoding="utf-8"))
+            page1_id = next(block["block_id"] for block in candidate["blocks"] if block["source"]["pdf_page"] == 1)
+            page2_id = next(block["block_id"] for block in candidate["blocks"] if block["source"]["pdf_page"] == 2)
+            self.assertEqual(response["status"], "complete")
+            self.assertEqual(snapshot["machine_validation"], "partial")
+            self.assertEqual(snapshot["blocked_block_ids"], [page1_id])
+            self.assertEqual(snapshot["releasable_block_ids"], [page2_id])
+            self.assertEqual(snapshot["execution_kind"], "controlled_test")
+            self.assertTrue(draft["test_only"])
 
     def test_validate_recomputes_release_and_rejects_tampered_snapshot(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:

@@ -45,13 +45,13 @@ class SourceReviewCliTests(unittest.TestCase):
         record["manifest_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         stage_manifest.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
-    def candidate_stage(self, root: Path) -> tuple[Path, Path, Path, dict]:
+    def candidate_stage(self, root: Path, *, input_kind: str = "synthetic") -> tuple[Path, Path, Path, dict]:
         helper = text_fixture.SourceTextCliTests()
         source, jobs, _, stage, _ = helper.prepare_stage(root)
         source_request = root / "source-request.json"
         source_request.write_text(json.dumps({
             "schema_version": "1.0", "manifest_path": str(jobs / "JOB-001" / "manifest.json"),
-            "stage_id": "text-001", "source_lang": "en", "input_kind": "synthetic",
+            "stage_id": "text-001", "source_lang": "en", "input_kind": input_kind,
         }), encoding="utf-8")
         helper.invoke(source_request)
         candidates = json.loads((stage / "candidates.json").read_text(encoding="utf-8"))
@@ -116,13 +116,16 @@ class SourceReviewCliTests(unittest.TestCase):
         return payload, manifest.parent / "source-stages" / stage_id
 
     def controlled_candidate_stage(self, candidate_manifest: Path, stage_id: str, texts: list[str], *,
-                                   omit_last_page: bool = False, split_first_block: bool = False) -> Path:
+                                   omit_last_page: bool = False, split_first_block: bool = False,
+                                   input_kind: str | None = None) -> Path:
         source_stage = candidate_manifest.parent
         target = source_stage.parent / stage_id
         shutil.copytree(source_stage, target)
         candidate_path = target / "candidates.json"
         candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
         candidate["producer"]["execution_kind"] = "controlled_test"
+        if input_kind is not None:
+            candidate["input_kind"] = input_kind
         for block, text in zip(candidate["blocks"], texts):
             block["original_text"] = text
         if split_first_block:
@@ -153,6 +156,16 @@ class SourceReviewCliTests(unittest.TestCase):
         stage_record["manifest_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         stage_manifest_path.write_text(json.dumps(stage_record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
         return stage_manifest_path
+
+    def test_review_rejects_mixed_user_and_synthetic_candidate_contexts(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root, input_kind="user_provided")
+            second_manifest = self.controlled_candidate_stage(candidate_manifest, "controlled-synthetic", [], input_kind="synthetic")
+            response, stage = self.run_review(root, "review-mixed-input-kind", manifest, candidate_manifest, candidate,
+                                              second=second_manifest, exit_code=2)
+            self.assertEqual(response["code"], "candidate_input_kind_mismatch")
+            self.assertFalse((stage / "stage-manifest.json").exists())
 
     def test_missing_expected_normative_annex_creates_located_open_card(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:

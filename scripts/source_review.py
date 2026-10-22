@@ -460,6 +460,11 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
     if "second_candidate_stage_manifest_path" in request:
         second_path = resolve_local_path(request["second_candidate_stage_manifest_path"], require_exists=True)
         second, second_outputs, _ = _validate_candidate(second_path, job)
+        if first.get("input_kind") != second.get("input_kind"):
+            raise ContractError("candidate_input_kind_mismatch", "Candidate packages for one source review must use the same input_kind.")
+        if (first.get("input_kind") == "user_provided"
+                and any(candidate.get("producer", {}).get("execution_kind") == "controlled_test" for candidate in (first, second))):
+            raise ContractError("controlled_test_forbidden", "A user-provided source review cannot include any controlled_test candidate context.")
     risk_path: Path | None = None
     risk_obj: dict[str, Any] | None = None
     if "risk_map_path" in request:
@@ -695,6 +700,7 @@ def run(request_path: Path) -> int:
         return _response("complete", "complete", [*OUTPUTS, "stage-manifest.json"])
     except ContractError as error:
         if error.code in {"candidate_pages_incomplete", "candidate_block_location_invalid", "expected_inventory_location_invalid", "controlled_test_forbidden",
+                          "candidate_input_kind_mismatch",
                           "candidate_page_block_mismatch", "candidate_registration_mismatch", "candidate_source_mismatch",
                           "candidate_identity_mismatch", "candidate_inventory_mismatch", "expected_inventory_source_mismatch"}:
             status = "blocked"
