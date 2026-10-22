@@ -56,7 +56,7 @@ def _request(path: Path) -> dict[str, Any]:
     return value
 
 
-def _page_has_image(page: Any) -> bool:
+def _page_has_image(page: Any) -> bool | None:
     try:
         resources = page.get("/Resources")
         xobjects = resources.get("/XObject") if resources else None
@@ -66,7 +66,7 @@ def _page_has_image(page: Any) -> bool:
                 if obj.get("/Subtype") == "/Image":
                     return True
     except Exception:
-        return False
+        return None
     return False
 
 
@@ -172,8 +172,11 @@ def _extract(request: dict[str, Any], validated: dict[str, Any], stage_id: str) 
         for page_number, pdf_page in enumerate(reader.pages, start=1):
             text = pdf_page.extract_text() or ""
             warnings: list[str] = []
-            if _page_has_image(pdf_page):
+            image_status = _page_has_image(pdf_page)
+            if image_status is True:
                 warnings.append("image_region_present_unread");
+            elif image_status is None:
+                warnings.append("image_region_detection_unknown")
             if not text.strip():
                 warnings.append("no_text_layer_content_detected")
             page_blocks: list[str] = []
