@@ -105,7 +105,7 @@ def _validate_candidate(stage_manifest: Path, registration: dict[str, Any]) -> t
     for page in candidates["pages"]:
         image_path = page.get("image_path")
         image_sha = page.get("image_sha256")
-        if image_path is not None or image_sha is not None:
+        if expected_kind == "ocr" or image_path is not None or image_sha is not None:
             expected_path = f"pages/page-{page['pdf_page']:04d}.png"
             if (image_path != expected_path or not isinstance(image_sha, str)
                     or not re.fullmatch(r"[0-9a-f]{64}", image_sha)

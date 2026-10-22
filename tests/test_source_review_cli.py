@@ -265,6 +265,29 @@ class SourceReviewCliTests(unittest.TestCase):
             response, _ = self.run_review(root, "review-upgraded-ocr", manifest, stage_manifest, candidates, exit_code=3)
             self.assertEqual(response["code"], "candidate_execution_mismatch")
 
+    def test_ocr_candidate_must_bind_each_page_image_even_with_consistent_hashes(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            helper = ocr_fixture.SourceOcrCliTests()
+            _, _, request, ocr_stage, _ = helper.prepare_stage(root)
+            helper.controlled_backend(root)
+            helper.invoke(request)
+            manifest = ocr_stage.parent.parent / "manifest.json"
+            candidate_path = ocr_stage / "candidates.json"
+            candidates = json.loads(candidate_path.read_text(encoding="utf-8"))
+            for page in candidates["pages"]:
+                page.pop("image_path")
+                page.pop("image_sha256")
+            candidate_path.write_text(json.dumps(candidates, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            backend_path = ocr_stage / "backend-run.json"
+            backend = json.loads(backend_path.read_text(encoding="utf-8"))
+            backend["output_sha256"]["candidates.json"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+            backend_path.write_text(json.dumps(backend, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            stage_manifest = ocr_stage / "stage-manifest.json"
+            self.rewrite_stage_outputs(stage_manifest)
+            response, _ = self.run_review(root, "review-unbound-ocr-images", manifest, stage_manifest, candidates, exit_code=3)
+            self.assertEqual(response["code"], "candidate_page_image_invalid")
+
     def test_candidate_inventory_discovery_cannot_be_hidden_by_empty_expected_scope(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
             root = Path(temporary)
