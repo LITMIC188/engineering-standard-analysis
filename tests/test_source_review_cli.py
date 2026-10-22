@@ -21,6 +21,10 @@ FIXTURE_SPEC = importlib.util.spec_from_file_location("source_text_fixtures", RO
 assert FIXTURE_SPEC is not None and FIXTURE_SPEC.loader is not None
 text_fixture = importlib.util.module_from_spec(FIXTURE_SPEC)
 FIXTURE_SPEC.loader.exec_module(text_fixture)
+JOB_FIXTURE_SPEC = importlib.util.spec_from_file_location("job_preflight_fixtures", ROOT / "tests" / "test_job_preflight_cli.py")
+assert JOB_FIXTURE_SPEC is not None and JOB_FIXTURE_SPEC.loader is not None
+job_fixture = importlib.util.module_from_spec(JOB_FIXTURE_SPEC)
+JOB_FIXTURE_SPEC.loader.exec_module(job_fixture)
 
 
 class SourceReviewCliTests(unittest.TestCase):
@@ -35,6 +39,24 @@ class SourceReviewCliTests(unittest.TestCase):
         helper.invoke(source_request)
         candidates = json.loads((stage / "candidates.json").read_text(encoding="utf-8"))
         return jobs / "JOB-001" / "manifest.json", stage / "stage-manifest.json", source, candidates
+
+    def mixed_image_candidate_stage(self, root: Path) -> tuple[Path, Path, dict]:
+        source, jobs, preflight_request, _ = job_fixture.JobPreflightCliTests().prepare(root)
+        text_fixture.mixed_image_text_pdf(source)
+        registration = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "job_preflight.py"), "register", "--request", str(preflight_request)],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(registration.returncode, 0, registration.stdout + registration.stderr)
+        request = root / "mixed-image-source-request.json"
+        request.write_text(json.dumps({
+            "schema_version": "1.0", "manifest_path": str(jobs / "JOB-001" / "manifest.json"),
+            "stage_id": "mixed-image-text", "source_lang": "en", "input_kind": "synthetic",
+        }), encoding="utf-8")
+        text_fixture.SourceTextCliTests().invoke(request)
+        stage = jobs / "JOB-001" / "source-stages" / "mixed-image-text"
+        candidates = json.loads((stage / "candidates.json").read_text(encoding="utf-8"))
+        return jobs / "JOB-001" / "manifest.json", stage / "stage-manifest.json", candidates
 
     def make_inventory(self, source_hash: str, candidates: dict, *, omit_annex: bool = False, explicit_empty: bool = False) -> dict:
         domains = {}
@@ -134,6 +156,18 @@ class SourceReviewCliTests(unittest.TestCase):
                                            ("source_stage_manifest", stage / "stage-manifest.json")):
                 schema = json.loads((ROOT / "schemas" / f"{schema_name}.schema.json").read_text(encoding="utf-8"))
                 jsonschema.validate(json.loads(data_path.read_text(encoding="utf-8")), schema)
+
+    def test_unread_image_region_warning_becomes_a_page_and_block_located_open_card(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, candidate = self.mixed_image_candidate_stage(root)
+            self.assertIn("image_region_present_unread", candidate["pages"][0]["warnings"])
+            _, stage = self.run_review(root, "review-mixed-image", manifest, candidate_manifest, candidate)
+            cards = json.loads((stage / "cards.json").read_text(encoding="utf-8"))["cards"]
+            card = next(card for card in cards if card["category"] == "image_region_unread")
+            self.assertEqual(card["status"], "open")
+            self.assertEqual(card["source_locations"][0]["pdf_page"], 1)
+            self.assertEqual(card["affected_block_ids"], [candidate["blocks"][0]["block_id"]])
 
     def test_missing_domain_and_empty_scope_do_not_claim_review_complete(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:

@@ -405,6 +405,12 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
                                job=job, pages=[page_no], blocks=page.get("block_ids", []), risk="unknown",
                                evidence=[f"candidate-page:{page_no}", *page.get("warnings", [])],
                                action="Review the source page and resolve the missing or low-confidence evidence."))
+        if "image_region_present_unread" in page.get("warnings", []):
+            cards.append(_card(["image-region-unread", page_no], "image_region_unread",
+                               "This physical page contains an image region that the text candidate did not extract; its content remains unknown.",
+                               job=job, pages=[page_no], blocks=page.get("block_ids", []), risk="unknown",
+                               evidence=[f"candidate-page:{page_no}", "image_region_present_unread"],
+                               action="Inspect the page image and account for the unread region before relying on complete source coverage."))
     page_numbers = set(page_records)
     for domain in DOMAINS:
         if domain not in domains:
