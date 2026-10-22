@@ -100,6 +100,11 @@ class SourceAdvanceCliTests(unittest.TestCase):
         for domain in DOMAINS:
             items = page_items if domain == "pages" else []
             domains[domain] = {"status": "candidate" if items else "empty", "items": items}
+        observed_inventory = json.loads((candidate_stage / "inventory.json").read_text(encoding="utf-8"))
+        observed_chapters = [item for item in observed_inventory["domains"]["chapters"]["items"]
+                             if item["status"] == "candidate"]
+        if observed_chapters:
+            domains["chapters"] = {"status": "candidate", "items": observed_chapters}
         if include_annex:
             block = candidate["blocks"][-1]
             domains["normative_annexes"] = {"status": "candidate", "items": [{"item_id": "I-" + hashlib.sha256(b"expected-annex-a").hexdigest()[:20], "kind": "normative_annexes",

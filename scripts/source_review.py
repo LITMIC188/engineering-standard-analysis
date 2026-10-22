@@ -85,18 +85,93 @@ def _validate_candidate(stage_manifest: Path, registration: dict[str, Any]) -> t
     candidates = load_json(outputs["candidates.json"])
     inventory = load_json(outputs["inventory.json"])
     _same_origin(candidates, stage, registration)
-    if inventory.get("source_sha256") != registration.get("source_sha256"):
-        raise ContractError("candidate_inventory_mismatch", "Candidate inventory belongs to a different source SHA256.")
+    _validate_candidate_inventory(inventory, candidates, registration)
     producer = candidates.get("producer")
     expected_kind = "text" if stage.get("stage_type") == "source_text" else "ocr"
     if (not isinstance(producer, dict) or producer.get("kind") != expected_kind
             or producer.get("execution_kind") not in {"actual_local", "controlled_test"}
             or candidates.get("input_kind") not in {"synthetic", "user_provided"}):
         raise ContractError("candidate_producer_invalid", "Candidate producer metadata does not match its source stage.")
+    allowed_components = {"text": {"pypdf", "controlled-test-worker"},
+                          "ocr": {"rapidocr-onnxruntime", "controlled-test-worker"}}
+    if (candidates.get("schema_version") != "1.0" or producer.get("component") not in allowed_components[expected_kind]
+            or not isinstance(producer.get("component_version"), str) or not producer["component_version"].strip()):
+        raise ContractError("candidate_schema_invalid", "Candidate schema or producer component metadata does not match schema 1.0.")
     if candidates["input_kind"] == "user_provided" and producer["execution_kind"] == "controlled_test":
         raise ContractError("controlled_test_forbidden", "Controlled candidate fixtures cannot be used for user-provided source inputs.")
     _validate_candidate_shape(candidates, registration)
+    if stage.get("stage_type") == "source_ocr":
+        _validate_ocr_execution(outputs, candidates, registration)
+    for page in candidates["pages"]:
+        image_path = page.get("image_path")
+        image_sha = page.get("image_sha256")
+        if image_path is not None or image_sha is not None:
+            expected_path = f"pages/page-{page['pdf_page']:04d}.png"
+            if (image_path != expected_path or not isinstance(image_sha, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", image_sha)
+                    or image_path not in outputs or hash_file(outputs[image_path]) != image_sha):
+                raise ContractError("candidate_page_image_invalid", "Candidate page image reference is missing, misplaced, or has a different SHA256.")
     return candidates, outputs, stage
+
+
+def _validate_ocr_execution(outputs: dict[str, Path], candidate: dict[str, Any], job: dict[str, Any]) -> None:
+    backend_path = outputs.get("backend-run.json")
+    if backend_path is None:
+        raise ContractError("candidate_execution_mismatch", "OCR candidate has no committed backend execution record.")
+    backend = load_json(backend_path)
+    producer = candidate["producer"]
+    execution_kind = producer["execution_kind"]
+    expected_backend = "controlled_test" if execution_kind == "controlled_test" else "rapidocr_onnxruntime"
+    expected_component = "controlled-test-worker" if execution_kind == "controlled_test" else "rapidocr-onnxruntime"
+    if (backend.get("schema_version") != "1.0" or backend.get("source_sha256") != job.get("source_sha256")
+            or backend.get("execution_kind") != execution_kind or backend.get("backend_kind") != expected_backend
+            or backend.get("component") != producer.get("component") or backend.get("component") != expected_component
+            or backend.get("component_version") != producer.get("component_version")):
+        raise ContractError("candidate_execution_mismatch", "OCR candidate producer metadata does not match its backend execution record.")
+    output_hashes = backend.get("output_sha256")
+    page_count = job.get("physical_pages")
+    if not isinstance(output_hashes, dict) or not isinstance(page_count, int):
+        raise ContractError("candidate_execution_mismatch", "OCR backend output hashes or registered page count are invalid.")
+    required_outputs = ["raw/ocr.json", "candidates.json", "inventory.json",
+                        *(f"pages/page-{page:04d}.png" for page in range(1, page_count + 1))]
+    for name in required_outputs:
+        path = outputs.get(name)
+        if (path is None or not isinstance(output_hashes.get(name), str)
+                or output_hashes[name] != hash_file(path)):
+            raise ContractError("candidate_execution_mismatch", f"OCR backend execution hash does not match committed output {name}.")
+
+
+def _validate_candidate_inventory(inventory: dict[str, Any], candidate: dict[str, Any], job: dict[str, Any]) -> None:
+    domains = inventory.get("domains")
+    if (inventory.get("schema_version") != "1.0" or not isinstance(domains, dict)
+            or set(domains) != set(DOMAINS)):
+        raise ContractError("candidate_inventory_schema_invalid", "Candidate inventory schema_version or six-domain structure is invalid.")
+    if inventory.get("source_sha256") != job.get("source_sha256"):
+        raise ContractError("candidate_inventory_mismatch", "Candidate inventory belongs to a different source SHA256.")
+    page_count = job.get("physical_pages")
+    if not isinstance(page_count, int) or isinstance(page_count, bool) or page_count < 1:
+        raise ContractError("candidate_inventory_schema_invalid", "Registered physical page count is invalid.")
+    for domain, record in domains.items():
+        if (not isinstance(record, dict) or record.get("status") not in {"unknown", "candidate_scan_only"}
+                or not isinstance(record.get("items"), list) or not record["items"]):
+            raise ContractError("candidate_inventory_schema_invalid", f"Candidate inventory domain {domain} is invalid.")
+        item_ids: set[str] = set()
+        for item in record["items"]:
+            if (not isinstance(item, dict) or not isinstance(item.get("item_id"), str)
+                    or not re.fullmatch(r"I-[0-9a-f]{20}", item["item_id"]) or item["item_id"] in item_ids
+                    or not isinstance(item.get("label"), str) or item.get("kind") != domain
+                    or item.get("status") not in {"candidate", "unknown"} or not isinstance(item.get("evidence_refs"), list)):
+                raise ContractError("candidate_inventory_schema_invalid", f"Candidate inventory item in {domain} is invalid.")
+            item_ids.add(item["item_id"])
+            source = item.get("source")
+            if (not isinstance(source, dict) or source.get("file") != candidate.get("source", {}).get("file")
+                    or source.get("sha256") != job.get("source_sha256")
+                    or source.get("pdf_page") is not None and (not isinstance(source.get("pdf_page"), int)
+                        or isinstance(source.get("pdf_page"), bool) or source["pdf_page"] not in range(1, page_count + 1))
+                    or not isinstance(source.get("block_ids"), list)
+                    or any(not isinstance(block_id, str) or not re.fullmatch(r"B-[0-9a-f]{20}", block_id)
+                           for block_id in source["block_ids"])):
+                raise ContractError("candidate_inventory_schema_invalid", f"Candidate inventory location in {domain} is invalid.")
 
 
 def _validate_candidate_shape(candidate: dict[str, Any], job: dict[str, Any]) -> None:
@@ -104,21 +179,31 @@ def _validate_candidate_shape(candidate: dict[str, Any], job: dict[str, Any]) ->
     pages = candidate.get("pages")
     blocks = candidate.get("blocks")
     if (not isinstance(page_count, int) or not isinstance(pages, list) or not isinstance(blocks, list)
-            or candidate.get("review_status") != "unreviewed" or candidate.get("source_complete") is not False):
+            or candidate.get("review_status") != "unreviewed" or candidate.get("source_complete") is not False
+            or not isinstance(candidate.get("limitations"), list)):
         raise ContractError("candidate_shape_invalid", "Candidate pages and blocks must be present arrays.")
+    source = candidate.get("source")
+    if (not isinstance(source, dict) or source.get("sha256") != job.get("source_sha256")
+            or source.get("physical_pages") != page_count or not isinstance(source.get("file"), str)):
+        raise ContractError("candidate_schema_invalid", "Candidate source identity is incomplete or differs from registration.")
     page_numbers = [page.get("pdf_page") for page in pages if isinstance(page, dict)]
     if (len(page_numbers) != len(pages) or len(page_numbers) != len(set(page_numbers))
             or any(not isinstance(number, int) or isinstance(number, bool) or number not in range(1, page_count + 1) for number in page_numbers)):
         raise ContractError("candidate_pages_invalid", "Candidate package pages must be unique registered physical page numbers.")
     block_ids: set[str] = set()
-    if any(not isinstance(page.get("block_ids"), list) or page.get("text_status") not in {"extracted", "empty", "ocr_candidate", "low_confidence", "failed"}
-           or not isinstance(page.get("warnings"), list)
+    if any(not isinstance(page.get("block_ids"), list) or any(not isinstance(block_id, str) for block_id in page.get("block_ids", []))
+           or page.get("text_status") not in {"extracted", "empty", "ocr_candidate", "low_confidence", "failed"}
+           or not isinstance(page.get("warnings"), list) or any(not isinstance(warning, str) for warning in page.get("warnings", []))
            for page in pages):
         raise ContractError("candidate_page_invalid", "Candidate page status and block id list must match the source candidate schema.")
     for block in blocks:
         if (not isinstance(block, dict) or not isinstance(block.get("block_id"), str)
                 or not re.fullmatch(r"B-[0-9a-f]{20}", block["block_id"]) or block["block_id"] in block_ids
-                or not isinstance(block.get("read_order"), int) or isinstance(block.get("read_order"), bool) or block["read_order"] < 1):
+                or not isinstance(block.get("read_order"), int) or isinstance(block.get("read_order"), bool) or block["read_order"] < 1
+                or block.get("kind") != "text" or not isinstance(block.get("source_lang"), str)
+                or block.get("quality_status") not in {"candidate_unreviewed", "low_confidence_candidate_unreviewed"}
+                or not isinstance(block.get("evidence_refs"), list)
+                or any(not isinstance(ref, str) for ref in block.get("evidence_refs", []))):
             raise ContractError("candidate_block_identity_invalid", "Candidate blocks must have unique stable block ids.")
         block_ids.add(block["block_id"])
         source = block.get("source")
@@ -126,7 +211,10 @@ def _validate_candidate_shape(candidate: dict[str, Any], job: dict[str, Any]) ->
                 or not isinstance(source.get("pdf_page"), int) or isinstance(source.get("pdf_page"), bool)
                 or source.get("pdf_page") not in range(1, page_count + 1)
                 or source.get("page_kind") != "pdf" or not isinstance(source.get("locator"), str)
-                or not isinstance(block.get("evidence_refs"), list)):
+                or source.get("file") != candidate.get("source", {}).get("file")
+                or "bbox" not in source
+                or source.get("bbox") is not None and (not isinstance(source.get("bbox"), list) or len(source["bbox"]) != 4
+                    or any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in source["bbox"]))):
             raise ContractError("candidate_block_location_invalid", "Every candidate block must locate to this source and a known physical page.")
         if not isinstance(block.get("original_text"), str) or not block["original_text"]:
             raise ContractError("candidate_block_text_invalid", "Candidate block text must be non-empty source text.")
@@ -411,6 +499,12 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
                                job=job, pages=[page_no], blocks=page.get("block_ids", []), risk="unknown",
                                evidence=[f"candidate-page:{page_no}", "image_region_present_unread"],
                                action="Inspect the page image and account for the unread region before relying on complete source coverage."))
+        if "image_region_detection_unknown" in page.get("warnings", []):
+            cards.append(_card(["image-region-detection-unknown", page_no], "image_detection_unknown",
+                               "Image-region detection is unknown for this physical page; this does not assert that an image region was found.",
+                               job=job, pages=[page_no], blocks=page.get("block_ids", []), risk="unknown",
+                               evidence=[f"candidate-page:{page_no}", "image_region_detection_unknown"],
+                               action="Resolve image-region detection for this page before relying on complete source coverage."))
     page_numbers = set(page_records)
     for domain in DOMAINS:
         if domain not in domains:
@@ -460,6 +554,60 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
                                    "Expected item cannot be aligned reliably to candidate text or location.", job=job,
                                    pages=pages, blocks=matched_ids, expected={"label": item.get("label"), "source": item["source"]},
                                    risk=item_risk(item), evidence=item.get("evidence_refs", [])))
+    candidate_inventory = load_json(first_outputs["inventory.json"])
+    for domain in DOMAINS:
+        expected_record = domains.get(domain, {})
+        expected_items = [item for item in expected_record.get("items", []) if item.get("status") == "candidate"]
+        observed_record = candidate_inventory["domains"][domain]
+        for item in observed_record["items"]:
+            if item.get("status") != "candidate":
+                continue
+            source = item["source"]
+            page = source.get("pdf_page")
+            block_ids = [block_id for block_id in source.get("block_ids", []) if isinstance(block_id, str)]
+            if not isinstance(page, int):
+                cards.append(_card(["observed-item-location-unknown", domain, item["item_id"]], "observed_item_location_unknown",
+                                   "A detected candidate inventory item has no physical page location.", job=job,
+                                   pages=[], blocks=block_ids, actual={"label": item.get("label"), "source": source}, risk=item_risk(item),
+                                   evidence=item.get("evidence_refs", []),
+                                   action="Locate this candidate item on a registered physical page."))
+                continue
+            covered = False
+            relevant_expected = expected_items
+            identity_ambiguous = False
+            if domain != "pages":
+                physical_scope_items = [expected_item for expected_item in expected_items
+                                        if any(location.get("pdf_page") == page
+                                               and (not location.get("block_ids") or not block_ids
+                                                    or bool(set(location.get("block_ids", [])) & set(block_ids)))
+                                               for location in _locations(expected_item))]
+                label = re.sub(r"\s+", " ", str(item.get("label", "")).casefold()).strip()
+                identity_matches = [expected_item for expected_item in expected_items
+                                    if expected_item.get("item_id") == item.get("item_id")
+                                    or label and re.sub(r"\s+", " ", str(expected_item.get("label", "")).casefold()).strip() == label]
+                identity_ambiguous = len(identity_matches) > 1 or (not identity_matches and bool(physical_scope_items))
+                relevant_expected = identity_matches if len(identity_matches) == 1 else []
+            for expected_item in relevant_expected:
+                for expected_location in _locations(expected_item):
+                    if expected_location.get("pdf_page") != page:
+                        continue
+                    expected_blocks = {block_id for block_id in expected_location.get("block_ids", []) if isinstance(block_id, str)}
+                    if not expected_blocks or not block_ids or expected_blocks.intersection(block_ids):
+                        covered = True
+                        break
+                if covered:
+                    break
+            if not covered:
+                category = "observed_item_scope_unknown" if identity_ambiguous else "observed_item_out_of_scope"
+                reason = (f"Candidate inventory discovered {domain} item {item.get('label', item['item_id'])}, but it cannot be uniquely matched to an expected item identity."
+                          if identity_ambiguous else
+                          f"Candidate inventory discovered {domain} item {item.get('label', item['item_id'])} outside the supplied expected scope.")
+                cards.append(_card(["observed-item-out-of-scope", domain, item["item_id"]], category, reason,
+                                   job=job, pages=[page], blocks=block_ids,
+                                   expected={"domain": domain, "items": [entry.get("item_id") for entry in expected_items]},
+                                   actual={"item_id": item["item_id"], "label": item.get("label"), "source": source}, risk=item_risk(item),
+                                   evidence=item.get("evidence_refs", []),
+                                   action="Review this discovered candidate item and include or resolve its source scope."))
     for block_id in sorted(risk_conflicts):
         known_locations = [block["source"]["pdf_page"] for candidate in (first, second) if candidate
                            for block in candidate["blocks"] if block["block_id"] == block_id]

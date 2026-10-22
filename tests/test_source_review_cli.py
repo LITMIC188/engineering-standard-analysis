@@ -25,9 +25,26 @@ JOB_FIXTURE_SPEC = importlib.util.spec_from_file_location("job_preflight_fixture
 assert JOB_FIXTURE_SPEC is not None and JOB_FIXTURE_SPEC.loader is not None
 job_fixture = importlib.util.module_from_spec(JOB_FIXTURE_SPEC)
 JOB_FIXTURE_SPEC.loader.exec_module(job_fixture)
+OCR_FIXTURE_SPEC = importlib.util.spec_from_file_location("source_ocr_fixtures", ROOT / "tests" / "test_source_ocr_cli.py")
+assert OCR_FIXTURE_SPEC is not None and OCR_FIXTURE_SPEC.loader is not None
+ocr_fixture = importlib.util.module_from_spec(OCR_FIXTURE_SPEC)
+OCR_FIXTURE_SPEC.loader.exec_module(ocr_fixture)
 
 
 class SourceReviewCliTests(unittest.TestCase):
+    def rewrite_stage_outputs(self, stage_manifest: Path, *, drop: str | None = None) -> None:
+        stage = stage_manifest.parent
+        record = json.loads(stage_manifest.read_text(encoding="utf-8"))
+        if drop is not None:
+            record["outputs"] = [item for item in record["outputs"] if item["path"] != drop]
+        for item in record["outputs"]:
+            output_path = stage / item["path"]
+            item["sha256"] = hashlib.sha256(output_path.read_bytes()).hexdigest()
+        payload = {key: value for key, value in record.items() if key != "manifest_sha256"}
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        record["manifest_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        stage_manifest.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
     def candidate_stage(self, root: Path) -> tuple[Path, Path, Path, dict]:
         helper = text_fixture.SourceTextCliTests()
         source, jobs, _, stage, _ = helper.prepare_stage(root)
@@ -168,6 +185,164 @@ class SourceReviewCliTests(unittest.TestCase):
             self.assertEqual(card["status"], "open")
             self.assertEqual(card["source_locations"][0]["pdf_page"], 1)
             self.assertEqual(card["affected_block_ids"], [candidate["blocks"][0]["block_id"]])
+
+    def test_missing_raw_artifact_cannot_be_hidden_from_candidate_stage(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            raw = candidate_manifest.parent / "raw" / "extraction.json"
+            raw.unlink()
+            self.rewrite_stage_outputs(candidate_manifest, drop="raw/extraction.json")
+            response, _ = self.run_review(root, "review-missing-raw", manifest, candidate_manifest, candidate, exit_code=4)
+            self.assertEqual(response["code"], "stage_conflict")
+
+    def test_candidate_schema_version_is_validated_through_public_cli(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            candidate_manifest = self.controlled_candidate_stage(candidate_manifest, "controlled-observed-item", [])
+            candidate_path = candidate_manifest.parent / "candidates.json"
+            value = json.loads(candidate_path.read_text(encoding="utf-8"))
+            value["schema_version"] = "9.9"
+            candidate_path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            self.rewrite_stage_outputs(candidate_manifest)
+            response, _ = self.run_review(root, "review-invalid-candidate-schema", manifest, candidate_manifest, candidate, exit_code=3)
+            self.assertEqual(response["code"], "candidate_schema_invalid")
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            candidate_path = candidate_manifest.parent / "candidates.json"
+            value = json.loads(candidate_path.read_text(encoding="utf-8"))
+            value["producer"]["component_version"] = ""
+            candidate_path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            self.rewrite_stage_outputs(candidate_manifest)
+            response, _ = self.run_review(root, "review-invalid-producer", manifest, candidate_manifest, candidate, exit_code=3)
+            self.assertEqual(response["code"], "candidate_schema_invalid")
+
+    def test_candidate_inventory_schema_version_is_rejected_through_public_cli(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            inventory_path = candidate_manifest.parent / "inventory.json"
+            inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+            inventory["schema_version"] = "9.9"
+            inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            self.rewrite_stage_outputs(candidate_manifest)
+            response, _ = self.run_review(root, "review-invalid-inventory-schema", manifest, candidate_manifest, candidate, exit_code=3)
+            self.assertEqual(response["code"], "candidate_inventory_schema_invalid")
+
+    def test_missing_ocr_page_image_cannot_be_hidden_from_candidate_stage(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            helper = ocr_fixture.SourceOcrCliTests()
+            _, _, request, ocr_stage, _ = helper.prepare_stage(root)
+            helper.controlled_backend(root)
+            helper.invoke(request)
+            manifest = ocr_stage.parent.parent / "manifest.json"
+            candidates = json.loads((ocr_stage / "candidates.json").read_text(encoding="utf-8"))
+            image = ocr_stage / "pages" / "page-0001.png"
+            image.unlink()
+            self.rewrite_stage_outputs(ocr_stage / "stage-manifest.json", drop="pages/page-0001.png")
+            response, _ = self.run_review(root, "review-missing-ocr-image", manifest,
+                                          ocr_stage / "stage-manifest.json", candidates, exit_code=4)
+            self.assertEqual(response["code"], "stage_conflict")
+
+    def test_ocr_execution_kind_cannot_be_upgraded_without_matching_backend_run(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            helper = ocr_fixture.SourceOcrCliTests()
+            _, _, request, ocr_stage, _ = helper.prepare_stage(root)
+            helper.controlled_backend(root)
+            helper.invoke(request)
+            manifest = ocr_stage.parent.parent / "manifest.json"
+            candidate_path = ocr_stage / "candidates.json"
+            candidates = json.loads(candidate_path.read_text(encoding="utf-8"))
+            candidates["producer"]["execution_kind"] = "actual_local"
+            candidate_path.write_text(json.dumps(candidates, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            stage_manifest = ocr_stage / "stage-manifest.json"
+            self.rewrite_stage_outputs(stage_manifest)
+            response, _ = self.run_review(root, "review-upgraded-ocr", manifest, stage_manifest, candidates, exit_code=3)
+            self.assertEqual(response["code"], "candidate_execution_mismatch")
+
+    def test_candidate_inventory_discovery_cannot_be_hidden_by_empty_expected_scope(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            candidate_manifest = self.controlled_candidate_stage(candidate_manifest, "controlled-observed-item", [])
+            candidate_path = candidate_manifest.parent / "candidates.json"
+            inventory_path = candidate_manifest.parent / "inventory.json"
+            candidates = json.loads(candidate_path.read_text(encoding="utf-8"))
+            inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+            text_block = candidates["blocks"][0]
+            inventory["domains"]["tables"] = {"status": "candidate_scan_only", "items": [{
+                "item_id": "I-" + hashlib.sha256(b"observed-table-1").hexdigest()[:20], "kind": "tables",
+                "label": "Table 1 — Limits", "source": {"file": candidate["source"]["file"], "sha256": candidate["source"]["sha256"],
+                "pdf_page": text_block["source"]["pdf_page"], "block_ids": [text_block["block_id"]]},
+                "status": "candidate", "evidence_refs": [f"candidate-block:{text_block['block_id']}"]}]}
+            inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            stage_record = json.loads(candidate_manifest.read_text(encoding="utf-8"))
+            for output in stage_record["outputs"]:
+                output_path = candidate_manifest.parent / output["path"]
+                if output["path"] == "inventory.json":
+                    output["sha256"] = hashlib.sha256(output_path.read_bytes()).hexdigest()
+            self.rewrite_stage_outputs(candidate_manifest)
+            expected = self.make_inventory(candidate["source"]["sha256"], candidate, explicit_empty=True)
+            _, stage = self.run_review(root, "review-discovered-table", manifest, candidate_manifest, candidate, expected=expected)
+            cards = json.loads((stage / "cards.json").read_text(encoding="utf-8"))["cards"]
+            card = next(card for card in cards if card["category"] == "observed_item_out_of_scope")
+            self.assertEqual(card["source_locations"][0]["pdf_page"], text_block["source"]["pdf_page"])
+            self.assertEqual(card["affected_block_ids"], [text_block["block_id"]])
+
+    def test_same_page_object_scope_does_not_cover_a_second_table_in_the_same_block(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, _, candidate = self.candidate_stage(root)
+            candidate_manifest = self.controlled_candidate_stage(
+                candidate_manifest, "controlled-two-tables", ["1 Scope\nTable 1 — Limits\nTable 2 — Values"])
+            candidates = json.loads((candidate_manifest.parent / "candidates.json").read_text(encoding="utf-8"))
+            inventory_path = candidate_manifest.parent / "inventory.json"
+            inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+            block = candidates["blocks"][0]
+            items = []
+            for name in ("Table 1 — Limits", "Table 2 — Values"):
+                item_id = "I-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:20]
+                items.append({"item_id": item_id, "kind": "tables", "label": name,
+                              "source": {"file": candidate["source"]["file"], "sha256": candidate["source"]["sha256"],
+                                         "pdf_page": block["source"]["pdf_page"], "block_ids": [block["block_id"]]},
+                              "status": "candidate", "evidence_refs": [f"candidate-block:{block['block_id']}"]})
+            inventory["domains"]["tables"] = {"status": "candidate_scan_only", "items": items}
+            inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            self.rewrite_stage_outputs(candidate_manifest)
+            expected = self.make_inventory(candidate["source"]["sha256"], candidate)
+            expected["domains"]["tables"] = {"status": "candidate", "items": [items[0]]}
+            _, stage = self.run_review(root, "review-two-tables", manifest, candidate_manifest, candidate, expected=expected)
+            cards = json.loads((stage / "cards.json").read_text(encoding="utf-8"))["cards"]
+            card = next(card for card in cards if card["category"] == "observed_item_scope_unknown"
+                        and card["actual_location"]["label"] == "Table 2 — Values")
+            self.assertEqual(card["source_locations"][0]["pdf_page"], block["source"]["pdf_page"])
+            self.assertEqual(card["affected_block_ids"], [block["block_id"]])
+
+    def test_unknown_image_detection_warning_becomes_open_unknown_card(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, candidate = self.mixed_image_candidate_stage(root)
+            candidate_manifest = self.controlled_candidate_stage(candidate_manifest, "controlled-image-unknown", [])
+            candidate_path = candidate_manifest.parent / "candidates.json"
+            value = json.loads(candidate_path.read_text(encoding="utf-8"))
+            value["pages"][0]["warnings"] = ["image_region_detection_unknown"]
+            candidate_path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            stage_record = json.loads(candidate_manifest.read_text(encoding="utf-8"))
+            for output in stage_record["outputs"]:
+                if output["path"] == "candidates.json":
+                    output["sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+            self.rewrite_stage_outputs(candidate_manifest)
+            _, stage = self.run_review(root, "review-image-unknown", manifest, candidate_manifest, candidate)
+            cards = json.loads((stage / "cards.json").read_text(encoding="utf-8"))["cards"]
+            card = next(card for card in cards if card["category"] == "image_detection_unknown")
+            self.assertEqual(card["status"], "open")
+            self.assertEqual(card["risk_tier"], "unknown")
+            self.assertEqual(card["source_locations"][0]["pdf_page"], 1)
 
     def test_missing_domain_and_empty_scope_do_not_claim_review_complete(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:

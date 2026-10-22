@@ -158,6 +158,27 @@ def _validate_stage_record(record: dict[str, Any], stage_dir: Path) -> dict[str,
         if not is_within(path, stage_dir.resolve(strict=True)) or not path.is_file() or hash_file(path) != item["sha256"]:
             raise ContractError("stage_conflict", "Existing stage output failed integrity validation.")
         output_hashes[item["path"]] = item["sha256"]
+    stage_type = record.get("stage_type")
+    required: set[str]
+    if stage_type == "source_text":
+        required = {"raw/extraction.json", "candidates.json", "inventory.json", "preview.md"}
+    elif stage_type == "source_ocr":
+        from job_contract import validate_job_manifest
+
+        job = validate_job_manifest(stage_dir.parent.parent / "manifest.json")["manifest"]
+        page_count = job.get("physical_pages")
+        if not isinstance(page_count, int) or page_count < 1:
+            raise ContractError("stage_conflict", "Registered physical page count is invalid.")
+        required = {"raw/ocr.json", "backend-run.json", "candidates.json", "inventory.json", "preview.md"}
+        required.update(f"pages/page-{page:04d}.png" for page in range(1, page_count + 1))
+    elif stage_type == "source_review":
+        required = {"coverage-report.json", "cards.json", "preview.md"}
+    elif stage_type == "source_advance":
+        required = {"machine-snapshot.json", "draft-input.json"}
+    else:
+        required = set()
+    if required - output_hashes.keys():
+        raise ContractError("stage_conflict", "Existing stage is missing a required committed artifact.")
     return output_hashes
 
 
