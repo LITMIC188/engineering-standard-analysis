@@ -4,7 +4,7 @@
   "title": "ESA machine-validated draft input scope",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "ready_for_draft", "input_kind", "execution_kind", "dependency_sha256", "test_only", "human_review_status", "review_status", "source_complete"],
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "ready_for_draft", "input_kind", "execution_kind", "dependency_sha256", "test_only", "allow_controlled_test", "human_review_status", "review_status", "source_complete"],
   "properties": {
     "schema_version": {"const": "1.0"}, "job_id": {"type": "string"},
     "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "standard_id": {"type": "string"},
@@ -12,7 +12,7 @@
     "ready_for_draft": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
     "input_kind": {"enum": ["synthetic", "user_provided"]}, "execution_kind": {"enum": ["actual_local", "controlled_test"]},
     "dependency_sha256": {"type": "object", "minProperties": 2, "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
-    "test_only": {"type": "boolean"}, "human_review_status": {"const": "unreviewed"},
+    "test_only": {"type": "boolean"}, "allow_controlled_test": {"type": "boolean"}, "human_review_status": {"const": "unreviewed"},
     "review_status": {"const": "draft"}, "source_complete": {"const": false}
   }
 }

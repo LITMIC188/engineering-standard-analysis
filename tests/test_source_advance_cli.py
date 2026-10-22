@@ -34,7 +34,8 @@ class SourceAdvanceCliTests(unittest.TestCase):
     def prepare_pipeline(self, root: Path, *, pages_empty: bool = False,
                          risk_tier: str | None = "ordinary", include_annex: bool = False,
                          second_page: bool = False, miss_annex: bool = False,
-                         execution_kind: str = "actual_local", omit_candidate_page: int | None = None) -> tuple[Path, Path, Path, dict]:
+                         execution_kind: str = "actual_local", omit_candidate_page: int | None = None,
+                         page_only_scope: bool = False) -> tuple[Path, Path, Path, dict]:
         import importlib.util
 
         spec = importlib.util.spec_from_file_location("source_advance_preflight_fixture", ROOT / "tests" / "test_job_preflight_cli.py")
@@ -90,9 +91,12 @@ class SourceAdvanceCliTests(unittest.TestCase):
         page_items = []
         if not pages_empty:
             for page in candidate["pages"]:
+                page_source = {"sha256": source_sha, "pdf_page": page["pdf_page"]}
+                if not page_only_scope:
+                    page_source["block_ids"] = page["block_ids"]
                 page_items.append({"item_id": "I-" + hashlib.sha256(f"page-{page['pdf_page']}".encode()).hexdigest()[:20],
-                    "kind": "pages", "label": f"Page {page['pdf_page']}", "source": {"sha256": source_sha,
-                    "pdf_page": page["pdf_page"], "block_ids": page["block_ids"]}, "status": "candidate", "evidence_refs": [f"page:{page['pdf_page']}"]})
+                    "kind": "pages", "label": f"Page {page['pdf_page']}", "source": page_source,
+                    "status": "candidate", "evidence_refs": [f"page:{page['pdf_page']}"]})
         for domain in DOMAINS:
             items = page_items if domain == "pages" else []
             domains[domain] = {"status": "candidate" if items else "empty", "items": items}
@@ -146,6 +150,7 @@ class SourceAdvanceCliTests(unittest.TestCase):
             snapshot = json.loads((stage / "machine-snapshot.json").read_text(encoding="utf-8"))
             draft = json.loads((stage / "draft-input.json").read_text(encoding="utf-8"))
             self.assertEqual(snapshot["machine_validation"], "pass")
+            self.assertEqual(snapshot["candidate_stage_id"], "text-001")
             self.assertEqual(snapshot["human_review_status"], "unreviewed")
             self.assertEqual(snapshot["review_status"], "draft")
             self.assertFalse(snapshot["source_complete"])
@@ -173,6 +178,15 @@ class SourceAdvanceCliTests(unittest.TestCase):
             self.assertEqual(snapshot["machine_validation"], "blocked")
             self.assertEqual(snapshot["releasable_block_ids"], [])
             self.assertEqual(set(snapshot["blocked_block_ids"]), {block["block_id"] for block in candidate["blocks"]})
+
+    def test_page_only_expected_inventory_releases_candidates_on_that_page(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, review_manifest, candidate = self.prepare_pipeline(root, page_only_scope=True)
+            stage, response = self.advance(root, manifest, candidate_manifest, review_manifest)
+            draft = json.loads((stage / "draft-input.json").read_text(encoding="utf-8"))
+            self.assertEqual(response["status"], "complete")
+            self.assertEqual(draft["ready_for_draft"], [block["block_id"] for block in candidate["blocks"]])
 
     def test_open_card_blocks_its_page_while_an_independent_page_can_advance(self) -> None:
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
@@ -225,6 +239,16 @@ class SourceAdvanceCliTests(unittest.TestCase):
             draft = json.loads((test_stage / "draft-input.json").read_text(encoding="utf-8"))
             self.assertEqual(response["status"], "complete")
             self.assertTrue(draft["test_only"])
+            validate_request = root / "validate-blocked-controlled.json"
+            validate_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_manifest_path": str(blocked_stage / "stage-manifest.json")}), encoding="utf-8")
+            _, blocked_validation = self.invoke(["validate", "--request", str(validate_request)], 2)
+            self.assertEqual(blocked_validation["code"], "machine_validation_blocked")
+            explicit_validation = root / "validate-explicit-controlled.json"
+            explicit_validation.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_manifest_path": str(test_stage / "stage-manifest.json")}), encoding="utf-8")
+            _, allowed_validation = self.invoke(["validate", "--request", str(explicit_validation)], 0)
+            self.assertEqual(allowed_validation["ready_for_draft"], draft["ready_for_draft"])
             self.assertEqual(draft["ready_for_draft"], [block["block_id"] for block in candidate["blocks"]])
 
     def test_validate_recomputes_release_and_rejects_tampered_snapshot(self) -> None:
@@ -248,6 +272,28 @@ class SourceAdvanceCliTests(unittest.TestCase):
             request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
                 "stage_manifest_path": str(stage / "stage-manifest.json")}), encoding="utf-8")
             _, response = self.invoke(["validate", "--request", str(request)], 4)
+            self.assertEqual(response["code"], "snapshot_recomputation_mismatch")
+
+    def test_idempotent_advance_recomputes_instead_of_trusting_rehashed_scope(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            manifest, candidate_manifest, review_manifest, _ = self.prepare_pipeline(root)
+            stage, _ = self.advance(root, manifest, candidate_manifest, review_manifest)
+            for name in ("machine-snapshot.json", "draft-input.json"):
+                path = stage / name
+                value = json.loads(path.read_text(encoding="utf-8"))
+                field = "releasable_block_ids" if name == "machine-snapshot.json" else "ready_for_draft"
+                value[field] = ["B-ffffffffffffffffffff"]
+                path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            stage_manifest_path = stage / "stage-manifest.json"
+            stage_record = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
+            for output in stage_record["outputs"]:
+                output["sha256"] = hashlib.sha256((stage / output["path"]).read_bytes()).hexdigest()
+            unsigned_record = {key: value for key, value in stage_record.items() if key != "manifest_sha256"}
+            canonical_record = json.dumps(unsigned_record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+            stage_record["manifest_sha256"] = hashlib.sha256(canonical_record.encode("utf-8")).hexdigest()
+            stage_manifest_path.write_text(json.dumps(stage_record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            _, response = self.advance(root, manifest, candidate_manifest, review_manifest, expected=4)
             self.assertEqual(response["code"], "snapshot_recomputation_mismatch")
 
     def test_validate_rejects_source_drift_without_changing_committed_snapshot(self) -> None:

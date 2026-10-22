@@ -129,6 +129,12 @@ def _source_scope(candidate: dict[str, Any], inventory: dict[str, Any]) -> tuple
             for location in locations:
                 if isinstance(location, dict):
                     allowed.update(block_id for block_id in location.get("block_ids", []) if isinstance(block_id, str))
+                    page_number = location.get("pdf_page")
+                    if isinstance(page_number, int):
+                        allowed.update(block_id for block_id, source_page in
+                                       ((block["block_id"], block.get("source", {}).get("pdf_page"))
+                                        for block in candidate.get("blocks", []) if isinstance(block, dict))
+                                       if source_page == page_number)
     return block_ids, allowed & block_ids
 
 
@@ -225,13 +231,15 @@ def _decision(job: dict[str, Any], candidates: dict[str, Any], inventory: dict[s
         "human_review_status": "unreviewed", "review_status": "draft", "source_complete": False,
         "candidate_stage_id": candidates.get("stage_id", ""), "review_stage_id": review["manifest"].get("stage_id", ""),
         "input_kind": candidates.get("input_kind"), "execution_kind": execution,
+        "allow_controlled_test": allow_controlled_test,
         "releasable_block_ids": releasable, "blocked_block_ids": blocked_ids, "block_reasons": reasons,
         "global_blockers": global_reasons}
     draft = {"schema_version": "1.0", "job_id": job["job_id"], "input_identity": job["input_identity"],
         "standard_id": job["standard_id"], "edition": job["edition"], "source_sha256": job["source_sha256"],
         "ready_for_draft": releasable, "input_kind": candidates.get("input_kind"), "execution_kind": execution,
         "dependency_sha256": dependencies,
-        "test_only": execution == "controlled_test", "human_review_status": "unreviewed", "review_status": "draft",
+        "test_only": execution == "controlled_test", "allow_controlled_test": allow_controlled_test,
+        "human_review_status": "unreviewed", "review_status": "draft",
         "source_complete": False}
     return snapshot, draft
 
@@ -249,9 +257,9 @@ def _advance(request_path: Path) -> int:
     request_hash = request_sha256(normalized)
     if target.exists():
         _, outputs = verify_existing_stage(target, request_hash)
-        saved_snapshot = load_json(target / "machine-snapshot.json")
-        saved_draft = load_json(target / "draft-input.json")
-        machine_state = saved_snapshot.get("machine_validation")
+        saved_snapshot, saved_draft = _recompute_committed(manifest_path, target / "stage-manifest.json", job,
+                                                           expected_request_hash=request_hash)
+        machine_state = saved_snapshot["machine_validation"]
         response_status = "complete" if machine_state in {"pass", "partial"} else "blocked"
         response_code = "idempotent" if machine_state == "pass" else f"idempotent_{machine_state}"
         return _response(response_status, response_code, output_files=sorted([*outputs, "stage-manifest.json"]),
@@ -293,12 +301,8 @@ def _advance(request_path: Path) -> int:
                      ready_for_draft=draft["ready_for_draft"], message="Review the blocked source scope before consuming a draft.")
 
 
-def _validate(request_path: Path) -> int:
-    request = _request(request_path, VALIDATE_FIELDS)
-    manifest_path = resolve_local_path(request["manifest_path"], require_exists=True)
-    registration = validate_job_manifest(manifest_path)
-    job = registration["manifest"]
-    stage_path = resolve_local_path(request["stage_manifest_path"], require_exists=True)
+def _recompute_committed(manifest_path: Path, stage_path: Path, job: dict[str, Any],
+                         *, expected_request_hash: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     validated = validate_stage(stage_path, expected_stage_type="source_advance")
     record = validated["manifest"]
     if record.get("job_id") != job.get("job_id") or record.get("input_identity") != job.get("input_identity") or record.get("source_sha256") != job.get("source_sha256"):
@@ -308,15 +312,37 @@ def _validate(request_path: Path) -> int:
     review_path = roles.get("review_stage_manifest")
     if not isinstance(candidate_path, str) or not isinstance(review_path, str):
         raise ContractError("advance_inputs_missing", "Advance stage does not bind candidate and review stage manifests.")
+    candidate_path = str(resolve_local_path(candidate_path, require_exists=True))
+    review_path = str(resolve_local_path(review_path, require_exists=True))
+    committed_draft = load_json(validated["output_paths"]["draft-input.json"])
+    allow_controlled_test = committed_draft.get("allow_controlled_test")
+    if not isinstance(allow_controlled_test, bool):
+        raise ContractError("advance_request_binding_invalid", "Committed controlled-test policy is missing or invalid.")
+    replay_request = {"schema_version": "1.0", "manifest_path": str(manifest_path), "stage_id": record["stage_id"],
+        "candidate_stage_manifest_path": candidate_path, "review_stage_manifest_path": review_path,
+        "allow_controlled_test": allow_controlled_test}
+    replay_hash = request_sha256(replay_request)
+    if replay_hash != record.get("request_sha256") or (expected_request_hash is not None and replay_hash != expected_request_hash):
+        raise ContractError("advance_request_hash_mismatch", "Committed controlled-test policy does not match the advance request identity.")
     candidates, inventory, review, risk_map, _ = _review_context(manifest_path, Path(candidate_path), Path(review_path), job)
     dependencies = _dependency_hashes(Path(candidate_path), Path(review_path))
     snapshot, draft = _decision(job, candidates, inventory, review, risk_map, dependencies,
-                                allow_controlled_test=bool(load_json(validated["output_paths"]["draft-input.json"]).get("test_only")))
+                                allow_controlled_test=allow_controlled_test)
     expected = {"machine-snapshot.json": canonical_json(snapshot), "draft-input.json": canonical_json(draft)}
     for name, contents in expected.items():
         output_path = validated["output_paths"].get(name)
         if output_path is None or output_path.read_bytes() != contents:
             raise ContractError("snapshot_recomputation_mismatch", "Committed release scope differs from the scope recomputed from current source and review evidence.")
+    return snapshot, draft
+
+
+def _validate(request_path: Path) -> int:
+    request = _request(request_path, VALIDATE_FIELDS)
+    manifest_path = resolve_local_path(request["manifest_path"], require_exists=True)
+    registration = validate_job_manifest(manifest_path)
+    job = registration["manifest"]
+    stage_path = resolve_local_path(request["stage_manifest_path"], require_exists=True)
+    snapshot, draft = _recompute_committed(manifest_path, stage_path, job)
     status = "complete" if snapshot["machine_validation"] in {"pass", "partial"} else "blocked"
     return _response(status, "validated" if status == "complete" else "machine_validation_" + snapshot["machine_validation"],
                      ready_for_draft=draft["ready_for_draft"])
