@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_coverage_report.schema.json",
+  "title": "ESA source coverage report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "stage_type", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "candidate_stage_ids", "coverage", "open_card_count", "notice_count", "review_complete", "human_review_status"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "stage_type": {"const": "source_review"},
+    "job_id": {"type": "string"}, "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "standard_id": {"type": "string"}, "edition": {"type": "string"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "candidate_stage_ids": {"type": "array", "items": {"type": "string"}},
+    "coverage": {"type": "object", "additionalProperties": {"type": "object", "required": ["expected_status", "expected_items"], "properties": {"expected_status": {"enum": ["candidate", "unknown", "empty"]}, "expected_items": {"type": "integer", "minimum": 0}}}},
+    "open_card_count": {"type": "integer", "minimum": 0}, "notice_count": {"type": "integer", "minimum": 0},
+    "review_complete": {"const": false}, "human_review_status": {"const": "unreviewed"}
+  }
+}

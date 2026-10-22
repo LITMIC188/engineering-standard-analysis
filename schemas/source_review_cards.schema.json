@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_review_cards.schema.json",
+  "title": "ESA source review cards",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "cards"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string"},
+    "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "standard_id": {"type": "string"},
+    "edition": {"type": "string"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "cards": {"type": "array", "items": {"$ref": "#/$defs/card"}}
+  },
+  "$defs": {
+    "card": {
+      "type": "object", "additionalProperties": false,
+      "required": ["card_id", "category", "status", "risk_tier", "reason", "standard_id", "edition", "source_sha256", "source_locations", "expected_location", "actual_location", "affected_block_ids", "evidence_refs", "next_action"],
+      "properties": {
+        "card_id": {"type": "string", "pattern": "^C-[0-9a-f]{20}$"}, "category": {"type": "string"},
+        "status": {"enum": ["open", "notice"]}, "risk_tier": {"enum": ["ordinary", "safety_critical", "engineering", "unknown"]},
+        "reason": {"type": "string"}, "standard_id": {"type": "string"}, "edition": {"type": "string"},
+        "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "source_locations": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["pdf_page", "block_ids"], "properties": {"pdf_page": {"type": ["integer", "null"], "minimum": 1}, "block_ids": {"type": "array", "items": {"type": "string"}}}}},
+        "expected_location": {}, "actual_location": {}, "affected_block_ids": {"type": "array", "items": {"type": "string"}},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}}, "next_action": {"type": "string"}
+      }
+    }
+  }
+}

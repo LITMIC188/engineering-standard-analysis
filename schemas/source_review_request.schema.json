@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_review_request.schema.json",
+  "title": "ESA source review request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "candidate_stage_manifest_path", "expected_inventory_path"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "candidate_stage_manifest_path": {"type": "string", "minLength": 1},
+    "expected_inventory_path": {"type": "string", "minLength": 1},
+    "second_candidate_stage_manifest_path": {"type": "string", "minLength": 1},
+    "risk_map_path": {"type": "string", "minLength": 1}
+  }
+}
