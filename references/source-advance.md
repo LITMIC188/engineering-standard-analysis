@@ -13,9 +13,9 @@ python -X utf8 scripts/source_advance.py validate --request validate-request.jso
 
 页面清单的 `pages` 域必须正向声明可对齐的物理页和块范围；仅声明物理页时，该页候选块作为正向覆盖范围。空或未知页面范围不会推导出对所有候选块的覆盖。其它域显式标记为空只表示本次范围为空，不单独阻断草稿输入。来源定位不清、范围无法映射或范围外块均保留为 blocked。
 
-输出 `machine-snapshot.json` 和 `draft-input.json`，记录 `machine_validation` 为 `pass`、`partial` 或 `blocked`，并始终保持 `human_review_status: unreviewed`、`review_status: draft`、`source_complete: false`。清单状态 `complete` 表示快照工件已提交；机器状态独立表达可放行范围。部分或全部阻断仍会提交可审阅快照并以退出码 2 返回。
+输出 `machine-snapshot.json` 和 `draft-input.json`，记录 `machine_validation` 为 `pass`、`partial` 或 `blocked`，并始终保持 `human_review_status: unreviewed`、`review_status: draft`、`source_complete: false`。清单状态 `complete` 表示快照工件已提交；机器状态独立表达可放行范围。`pass` 或 `partial` 有明确可放行范围时返回退出码 0；全部阻断时仍提交可审阅快照，并返回退出码 2。
 
-候选 `execution_kind: controlled_test` 只可用于 `input_kind: synthetic` 且请求显式设置 `allow_controlled_test: true` 的测试草稿；输出的 `test_only` 标记为 true，授权选项随快照保存并由 advance 请求哈希重验。受控结果不能与 `user_provided` 输入混合。
+主候选与审查绑定的次候选必须使用相同 `input_kind`；任一候选为 `execution_kind: controlled_test` 时，整组消费都按受控测试处理。它只可用于 `input_kind: synthetic` 且请求显式设置 `allow_controlled_test: true` 的测试草稿；输出的 `test_only` 标记为 true，授权选项随快照保存并由 advance 请求哈希重验。受控结果不能与 `user_provided` 输入混合。
 
 后续消费者应调用 `validate`，请求给出当前 `manifest_path` 与快照 `stage_manifest_path`。它会再次核验已登记源、候选及 review 依赖，并从 review 绑定风险与预期清单重算草稿范围；仅当提交内容与重算结果一致时返回 `ready_for_draft`。SHA-256 绑定内容完整性，不构成签名或身份认证。
 
