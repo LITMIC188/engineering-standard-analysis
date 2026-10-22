@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_machine_snapshot.schema.json",
+  "title": "ESA source machine validation snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "stage_type", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "dependency_sha256", "machine_validation", "human_review_status", "review_status", "source_complete", "candidate_stage_id", "review_stage_id", "input_kind", "execution_kind", "releasable_block_ids", "blocked_block_ids", "block_reasons", "global_blockers"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "stage_type": {"const": "source_advance"},
+    "job_id": {"type": "string"}, "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "standard_id": {"type": "string"}, "edition": {"type": "string"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "dependency_sha256": {"type": "object", "minProperties": 2, "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+    "machine_validation": {"enum": ["pass", "partial", "blocked"]}, "human_review_status": {"const": "unreviewed"},
+    "review_status": {"const": "draft"}, "source_complete": {"const": false},
+    "candidate_stage_id": {"type": "string"}, "review_stage_id": {"type": "string"},
+    "input_kind": {"enum": ["synthetic", "user_provided"]}, "execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "releasable_block_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+    "blocked_block_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+    "block_reasons": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "code", "reason"], "properties": {"block_id": {"type": "string"}, "code": {"type": "string"}, "reason": {"type": "string"}}}},
+    "global_blockers": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["code", "reason"], "properties": {"code": {"type": "string"}, "reason": {"type": "string"}}}}
+  }
+}
