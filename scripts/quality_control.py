@@ -45,8 +45,8 @@ def _load_chain(job:dict[str,Any], *, allow_writer_lock:bool=False)->list[dict[s
   if any(event.get(key)!=identity.get(key) for key in ("job_id","input_identity","standard_id","edition","source_sha256")):
    raise WorkflowError("control_chain_invalid","Quality event is bound to a different registration.")
   try: _validate_event_references(event,job)
-  except WorkflowError as error: raise WorkflowError("control_chain_invalid","Quality event references failed integrity validation.") from error
-  except (ContractError,OSError,ValueError,KeyError,TypeError) as error: raise WorkflowError("control_chain_invalid","Quality event references failed integrity validation.") from error
+  except WorkflowError as error: raise WorkflowError("control_chain_invalid",f"Quality event references failed integrity validation ({error.code}).") from error
+  except (ContractError,OSError,ValueError,KeyError,TypeError) as error: raise WorkflowError("control_chain_invalid","Quality event references failed integrity validation (artifact or schema error).") from error
   if manifest!={"schema_version":"1.0","event_id":directory.name,"event_sha256":hash_file(event_path)} or event.get("event_id")!=directory.name or event.get("event_sha256")!=_hash({k:v for k,v in event.items() if k!="event_sha256"}):
    raise WorkflowError("control_chain_invalid","Quality event integrity check failed.")
   rows.append(event)

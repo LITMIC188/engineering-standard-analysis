@@ -242,7 +242,8 @@ def load_articles_stage(stage_manifest_path: Path, *, allow_controlled_test: boo
         translations[translation["block_id"]] = translation
         test_only = test_only or loaded["test_only"]
     quality = validate_current_quality_chain(manifest_path, advance_path, candidate_path,
-        [block["block_id"] for block in blocks], allow_controlled_test=allow_controlled_test, consumer_stage="translation")
+        [block["block_id"] for block in blocks], allow_controlled_test=allow_controlled_test,
+        consumer_stage="translation", quality_purpose=quality_purpose)
     outputs, report = _render(blocks, translations, identity=job["manifest"], input_kind=quality["input_kind"],
         execution_kind=quality["execution_kind"], test_only=quality["test_only"] or test_only)
     for filename, contents in outputs.items():
