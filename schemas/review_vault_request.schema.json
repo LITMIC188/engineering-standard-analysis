@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/review_vault_request.schema.json",
+  "title": "Review Vault command request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "manifest_path", "stage_id", "bundle_stage_manifest_path",
+    "policy_path", "review_vault_root", "target_scope", "vault_name",
+    "allow_write", "allow_controlled_test"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "policy_path": {"type": "string", "minLength": 1},
+    "review_vault_root": {"type": "string", "minLength": 1},
+    "target_scope": {"type": "string", "minLength": 1},
+    "vault_name": {"type": "string", "minLength": 1},
+    "obsidian_executable": {"type": "string", "minLength": 1},
+    "allow_write": {"type": "boolean"},
+    "allow_controlled_test": {"type": "boolean"},
+    "transaction_stage_manifest_path": {"type": "string", "minLength": 1},
+    "decision_relative_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+  }
+}
