@@ -542,4 +542,42 @@ class GoldsetCliTests(unittest.TestCase):
                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
             self.assertEqual(replay_run.returncode, 4, replay_run.stdout + replay_run.stderr)
 
+            # Re-sign a forged result, its raw trace, and its committed evaluation input.
+            # Typed reconstruction must reject semantic span forgery even when all file hashes agree.
+            import copy
+            from goldset import load_goldset_stage
+            from workflow_contract import WorkflowError, workflow_stage_sha256
+            valid_result = json.loads(result_path.read_text(encoding="utf-8"))
+            forged_result = copy.deepcopy(valid_result)
+            forged_sample = blind["samples"][0]
+            forged_result["result"]["samples"][0]["findings"] = [{
+                "category": forged_sample["category"],
+                "source_span": {"start": len(forged_sample["source_text"]) + 2,
+                    "end": len(forged_sample["source_text"]) + 3, "quote": "x"},
+                "translation_span": forged_sample["translation_span"]}]
+            forged_ref = forged_result["evidence_refs"][0]
+            forged_trace_path = Path(forged_ref["path"])
+            forged_trace = json.loads(forged_trace_path.read_text(encoding="utf-8"))
+            forged_trace["result_content_sha256"] = hashlib.sha256(
+                canonical_json(forged_result["result"])).hexdigest()
+            forged_raw_path = Path(forged_trace["raw_record"]["path"])
+            forged_raw = json.loads(forged_raw_path.read_text(encoding="utf-8"))
+            forged_raw["result_content_sha256"] = forged_trace["result_content_sha256"]
+            forged_raw_path.write_bytes(canonical_json(forged_raw))
+            forged_trace["raw_record"]["sha256"] = hashlib.sha256(forged_raw_path.read_bytes()).hexdigest()
+            forged_trace_path.write_bytes(canonical_json(forged_trace))
+            forged_ref["sha256"] = hashlib.sha256(forged_trace_path.read_bytes()).hexdigest()
+            forged_result_path = root / "goldset-resigned-invalid-span-result.json"
+            forged_result_path.write_bytes(canonical_json(forged_result))
+            evaluation_stage_path = manifest.parent / "workflow-stages" / "goldset-evaluate" / "stage-manifest.json"
+            evaluation_stage = json.loads(evaluation_stage_path.read_text(encoding="utf-8"))
+            result_input = next(item for item in evaluation_stage["inputs"] if item["role"] == "result")
+            result_input["path"] = str(forged_result_path.resolve())
+            result_input["sha256"] = hashlib.sha256(forged_result_path.read_bytes()).hexdigest()
+            evaluation_stage["manifest_sha256"] = workflow_stage_sha256(evaluation_stage)
+            evaluation_stage_path.write_bytes(canonical_json(evaluation_stage))
+            with self.assertRaises(WorkflowError) as caught:
+                load_goldset_stage(evaluation_stage_path, allow_controlled_test=True)
+            self.assertEqual(caught.exception.code, "evaluation_span_invalid")
+
 

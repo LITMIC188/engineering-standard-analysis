@@ -338,6 +338,7 @@ def load_goldset_stage(stage_manifest_path: Path, *, allow_controlled_test: bool
 def score_goldset_results(samples: list[dict[str, Any]], answers: list[dict[str, Any]],
                           predictions: list[dict[str, Any]], *, execution_evidence: bool) -> dict[str, Any]:
     """Score exact sample/category/span matches while excluding uncertain samples completely."""
+    _validate_prediction_spans(samples, predictions)
     sample_rows = {row["sample_id"]: row for row in samples}
     answer_rows = {row["sample_id"]: row for row in answers}
     result_ids = [row["sample_id"] for row in predictions]
@@ -569,7 +570,6 @@ def _evaluate(request_path: Path) -> int:
         submitted = task_samples.get(sample["sample_id"])
         if submitted != sample:
             raise WorkflowError("goldset_sample_stale", "Blind task and frozen samples differ.")
-    _validate_prediction_spans(blind["samples"], result["result"]["samples"])
     score = score_goldset_results(blind["samples"], answers["answers"], result["result"]["samples"], execution_evidence=has_trace)
     report = {"schema_version": "1.0", **score,
         "execution_evidence": "bound" if has_trace else "missing", "test_only": bool(blind["test_only"] or task["test_only"]),
