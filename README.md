@@ -29,6 +29,7 @@ Python 标准库支持文本/CSV/DOCX/XLSX和自有 JSON 格式发布文件。�
 - [独立语义复核任务](references/semantic-review.md)：V2.5 #9 的逐块检查、定位卡和执行记录；模型未报差异仍不代表人工批准。
 - [要求提取草稿](references/requirements-draft.md)：V2.5 #10 的原文跨度、专业待审队列和包候选；机器提取不代替专业审核。
 - [分层抽样材料](references/sampling.md)：V2.5 #11 的完整总体、普通样本和全量必审项；生成材料不表示实际审阅。
+- [审核包暂存](references/audit-bundle.md)：V2.5 #14 的稳定包身份、来源定位、草稿与开放问题；暂停时只生成阻断诊断。
 - [引用材料缺件检查](references/reference-check.md)：V2.5 #21 的精确版次与文件匹配、缺件卡及历史清单对照；材料可用仍待核验。
 - [历史批次状态映射](references/historical-import.md)：V2.5 #20 的批次接受、机器验证、开放问题与专业审签分离，不将聚合计数扩写为逐条人审。
 - [作业登记与预检接口](references/job-preflight.md)：V2.5 独立 CLI、路径策略、登记状态、输出哈希及下游清单校验入口。
