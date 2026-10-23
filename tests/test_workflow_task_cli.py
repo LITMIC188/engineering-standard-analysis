@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -65,7 +66,7 @@ class WorkflowTaskCliTests(unittest.TestCase):
                 "candidate_stage_manifest_path": str(candidate_manifest), "block_ids": [block_id], "task_id": "translation-001",
                 "context_block_ids": [], "task_kind": "translation",
                 "expected_producer": {"model": "gpt-6.1-sol", "effort": "high", "role": "translator"},
-                "allow_controlled_test": False}), encoding="utf-8")
+                "allow_controlled_test": True}), encoding="utf-8")
             exported = self.invoke(["export", "--request", str(request)], 0)
             self.assertEqual(json.loads(exported.stdout)["status"], "complete")
             task_dir = manifest.parent / "workflow-stages" / "task-export-001"
@@ -88,10 +89,65 @@ class WorkflowTaskCliTests(unittest.TestCase):
             import_request = root / "workflow-import.json"
             import_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
                 "stage_id": "task-import-001", "task_stage_manifest_path": str(task_dir / "stage-manifest.json"),
-                "result_path": str(result_path), "attempt_id": "attempt-1", "allow_controlled_test": False}), encoding="utf-8")
+                "result_path": str(result_path), "attempt_id": "attempt-1", "allow_controlled_test": True}), encoding="utf-8")
+            result_path.write_text(json.dumps({"schema_version": "1.0", "task_id": task["task_id"], "task_kind": "translation",
+                "request_sha256": task["request_sha256"], "input_sha256": task["input_sha256"],
+                "producer": {"execution_kind": "codex_task", "model": "gpt-6.1-luna", "effort": "medium", "task_ref": "codex-thread:sample"},
+                "result": {"block_id": block_id, "translation": "sample translation"}, "evidence_refs": []}), encoding="utf-8")
+            wrong_model = self.invoke(["import", "--request", str(import_request)], 3)
+            self.assertEqual(json.loads(wrong_model.stdout)["code"], "producer_mismatch")
+            result_path.write_text(json.dumps({"schema_version": "1.0", "task_id": task["task_id"], "task_kind": "translation",
+                "request_sha256": task["request_sha256"], "input_sha256": task["input_sha256"],
+                "producer": {"execution_kind": "codex_task", "model": "gpt-6.1-sol", "effort": "high", "task_ref": "codex-thread:sample"},
+                "result": {"block_id": block_id, "translation": "sample translation"}, "evidence_refs": []}), encoding="utf-8")
             blocked = self.invoke(["import", "--request", str(import_request)], 2)
             self.assertEqual(json.loads(blocked.stdout)["code"], "waiting_model")
             self.assertFalse((manifest.parent / "workflow-stages" / "task-import-001").exists())
+
+            result = {"block_id": block_id, "translation": "受控样例译文"}
+            result_hash = hashlib.sha256((json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
+            raw = {"task_ref": "codex-agent:controlled-fixture", "turn_or_call_id": "fixture-call-001",
+                "model": "gpt-6.1-sol", "effort": "high", "task_id": task["task_id"], "task_kind": "translation",
+                "request_sha256": task["request_sha256"], "result_content_sha256": result_hash, "evidence_kind": "test_only"}
+            raw_path = root / "controlled-record.json"
+            raw_path.write_text(json.dumps(raw, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            trace = {"schema_version": "1.0", "capture_method": "codex_subagent_tool", "task_ref": raw["task_ref"],
+                "turn_or_call_id": raw["turn_or_call_id"], "captured_at": "2026-10-23T00:00:00Z", "model": raw["model"],
+                "effort": raw["effort"], "task_id": raw["task_id"], "task_kind": raw["task_kind"],
+                "request_sha256": raw["request_sha256"], "result_content_sha256": result_hash, "evidence_kind": "test_only",
+                "raw_record": {"path": str(raw_path), "sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
+            trace_path = root / "controlled-trace.json"
+            trace_path.write_text(json.dumps(trace, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+            result_path.write_text(json.dumps({"schema_version": "1.0", "task_id": task["task_id"], "task_kind": "translation",
+                "request_sha256": task["request_sha256"], "input_sha256": task["input_sha256"],
+                "producer": {"execution_kind": "controlled_test", "model": "gpt-6.1-sol", "effort": "high", "task_ref": raw["task_ref"]},
+                "result": result, "evidence_refs": [{"kind": "codex_task_trace", "path": str(trace_path),
+                    "sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}, ensure_ascii=False), encoding="utf-8")
+            imported = self.invoke(["import", "--request", str(import_request)], 0)
+            self.assertEqual(json.loads(imported.stdout)["code"], "imported")
+            import_dir = manifest.parent / "workflow-stages" / "task-import-001"
+            for schema_name, filename in (("workflow_imported_result", "result.json"),
+                ("workflow_import_report", "import-report.json"), ("workflow_translation_draft", "translation-draft.json"),
+                ("workflow_stage_manifest", "stage-manifest.json")):
+                schema = json.loads((ROOT / "schemas" / f"{schema_name}.schema.json").read_text(encoding="utf-8"))
+                jsonschema.validate(json.loads((import_dir / filename).read_text(encoding="utf-8")), schema)
+            import sys
+            sys.path.insert(0, str(ROOT / "scripts"))
+            from workflow_task import load_translation_stage
+            imported_stage = manifest.parent / "workflow-stages" / "task-import-001" / "stage-manifest.json"
+            translation = load_translation_stage(imported_stage, allow_controlled_test=True)
+            self.assertEqual(translation["translation"]["translation"], "受控样例译文")
+            self.assertTrue(translation["test_only"])
+            self.assertEqual(translation["translation"]["input_kind"], "synthetic")
+            self.assertEqual(translation["translation"]["evidence_kind"], "test_only")
+            self.assertFalse(translation["translation"]["human_reviewed"])
+            repeated = self.invoke(["import", "--request", str(import_request)], 0)
+            self.assertEqual(json.loads(repeated.stdout)["code"], "idempotent")
+            registered = json.loads(manifest.read_text(encoding="utf-8"))
+            source_path = Path(registered["source_pdf"])
+            source_path.write_bytes(source_path.read_bytes() + b"stale-source")
+            stale = self.invoke(["import", "--request", str(import_request)], 4)
+            self.assertEqual(json.loads(stale.stdout)["code"], "source_hash_mismatch")
 
 
 if __name__ == "__main__":

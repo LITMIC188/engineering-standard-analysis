@@ -22,7 +22,7 @@ def load_workflow_request(path: Path, schema_name: str) -> dict[str, Any]:
     try:
         import jsonschema
 
-        jsonschema.Draft202012Validator(schema).validate(value)
+        jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(value)
     except ImportError as error:
         raise WorkflowError("schema_validator_unavailable", "The configured JSON Schema validator is unavailable.") from error
     except Exception as error:
@@ -36,7 +36,7 @@ def validate_workflow_document(value: dict[str, Any], schema_name: str) -> None:
     schema = load_json(Path(__file__).resolve().parents[1] / "schemas" / f"{schema_name}.schema.json")
     try:
         import jsonschema
-        jsonschema.Draft202012Validator(schema).validate(value)
+        jsonschema.Draft202012Validator(schema, format_checker=jsonschema.FormatChecker()).validate(value)
     except Exception as error:
         raise WorkflowError("invalid_document_schema", f"Workflow document does not match {schema_name} schema 1.0.") from error
 
@@ -82,6 +82,9 @@ def build_workflow_stage_record(*, job: dict[str, Any], stage_id: str, stage_typ
                                 outputs: list[dict[str, str]], status: str = "complete") -> dict[str, Any]:
     if stage_type not in _registry() or status != "complete":
         raise WorkflowError("unknown_stage_type", "Only registered complete workflow stage types can be committed.")
+    roles = [item.get("role") for item in inputs if isinstance(item, dict)]
+    if not inputs or len(roles) != len(inputs) or len(set(roles)) != len(roles):
+        raise WorkflowError("invalid_stage_inputs", "Workflow stages require unique explicit input roles.")
     manifest = job["manifest"]
     record: dict[str, Any] = {"schema_version": "1.0", "stage_type": stage_type, "stage_id": stage_id,
         "job_id": manifest["job_id"], "input_identity": manifest["input_identity"],
@@ -89,6 +92,7 @@ def build_workflow_stage_record(*, job: dict[str, Any], stage_id: str, stage_typ
         "source_sha256": manifest["source_sha256"], "request_sha256": hashlib.sha256(canonical_json(request)).hexdigest(),
         "inputs": inputs, "outputs": outputs, "status": status}
     record["manifest_sha256"] = workflow_stage_sha256(record)
+    validate_workflow_document(record, "workflow_stage_manifest")
     return record
 
 
@@ -177,16 +181,31 @@ def commit_workflow_stage(*, stage_dir: Path, record: dict[str, Any], output_byt
         raise WorkflowError("invalid_stage_outputs", "All staged output bytes must be declared exactly once.")
     if record.get("manifest_sha256") != workflow_stage_sha256(record) or record.get("stage_type") not in _registry():
         raise WorkflowError("invalid_stage_manifest", "Stage record self-hash or registered type is invalid.")
-    if any(is_link_or_reparse(path) for path in (stage_dir.parent, stage_dir)):
+    if stage_dir.parent.name != "workflow-stages" or record.get("stage_id") != stage_dir.name:
+        raise WorkflowError("stage_identity_mismatch", "Committed stage path and record identity do not match.")
+    job = validate_workflow_job(stage_dir.parent.parent / "manifest.json")
+    for key in ("job_id", "input_identity", "standard_id", "edition", "source_sha256"):
+        if record.get(key) != job["manifest"].get(key):
+            raise WorkflowError("stage_registration_mismatch", "Committed stage does not match its ready job registration.")
+    if not stage_dir.is_absolute() or any(is_link_or_reparse(path) for path in (stage_dir.parent, stage_dir)):
         raise WorkflowError("unsafe_stage_path", "Workflow stage directories cannot be links or reparse points.")
+    validate_workflow_document(record, "workflow_stage_manifest")
+    input_roles: set[str] = set()
+    for item in record["inputs"]:
+        if item["role"] in input_roles:
+            raise WorkflowError("duplicate_input_role", "Workflow stage input roles must be unique.")
+        input_roles.add(item["role"])
+        input_path = resolve_local_path(item["path"], require_exists=True)
+        if not input_path.is_file() or hash_file(input_path) != item["sha256"]:
+            raise WorkflowError("stage_input_changed", "A workflow stage input is missing or has changed before commit.")
     if stage_dir.exists():
         existing = validate_workflow_stage(stage_dir / "stage-manifest.json", expected_stage_type=record["stage_type"], allow_controlled_test=True)
         if existing["manifest"].get("request_sha256") == record["request_sha256"] and existing["manifest"] == record:
             return False
         raise WorkflowError("stage_conflict", "Workflow stage id already contains different or incomplete content.")
     stage_dir.mkdir(parents=True, exist_ok=False)
-    for relative, contents in output_bytes.items():
-        path = stage_dir / relative
+    for relative_name, contents in output_bytes.items():
+        path = stage_dir / relative_name
         if path.is_absolute() and not is_within(path, stage_dir):
             raise WorkflowError("unsafe_output_path", "Workflow output path escapes its stage.")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -227,11 +246,13 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
         raise WorkflowError("candidate_block_missing", "A requested source block is absent from the candidate stage.")
     input_kind = draft.get("input_kind")
     execution_kind = draft.get("execution_kind")
-    test_only = draft.get("test_only")
+    test_only = bool(draft.get("test_only") or input_kind == "synthetic" or execution_kind == "controlled_test")
     if input_kind not in {"synthetic", "user_provided"} or execution_kind not in {"actual_local", "controlled_test"} or not isinstance(test_only, bool):
         raise WorkflowError("source_evidence_unknown", "Candidate input and execution evidence must be explicit.")
     if execution_kind == "controlled_test" and (input_kind != "synthetic" or not allow_controlled_test):
         raise WorkflowError("controlled_test_forbidden", "Controlled tasks require synthetic input and explicit authorization.")
+    if input_kind == "synthetic" and not allow_controlled_test:
+        raise WorkflowError("controlled_test_forbidden", "Synthetic source tasks require explicit allow_controlled_test authorization.")
     controls = job["job_dir"] / "control-events"
     if controls.exists():
         if not controls.is_dir() or not any(controls.iterdir()):

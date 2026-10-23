@@ -20,4 +20,6 @@ The request follows `schemas/workflow_import_request.schema.json`. The result fi
 
 Before import, the CLI revalidates the current #2 registration, #6 scope, source candidate, quality controls and all dependency hashes. Stale source, changed dependencies, a non-ready block, wrong model/effort, missing trace, or conflicting attempt is rejected/blocked without upgrading an existing task. Each logical task accepts one import; another translation attempt requires a fresh export and task id. Imported drafts always have `human_reviewed=false`; controlled evidence remains `test_only`.
 
+Downstream workflow stages consume translations through `workflow_task.load_translation_stage(stage_manifest_path, allow_controlled_test=...)`. This typed consumer verifies the import stage, original result and raw execution record, rechecks the current source chain, and recomputes the saved translation and report before returning the draft.
+
 Exit status is 0 for complete/idempotent work, 2 when model/evidence or other external review is still required, 3 for invalid requests/evidence, and 4 for stale content or immutable-stage conflicts. All local stage manifests record hashes for their inputs and fixed registered outputs. The hashes show content integrity, not authorship.
