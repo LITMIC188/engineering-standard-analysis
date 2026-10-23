@@ -159,10 +159,89 @@ class ReviewVaultCliTests(unittest.TestCase):
             transaction = json.loads((apply_dir / "transaction-manifest.json").read_text(encoding="utf-8"))
             self.assertTrue(transaction["test_only"])
             self.assertEqual(transaction["state"], "committed")
+            import review_vault
+            loaded = review_vault.load_review_vault_transaction(apply_dir / "stage-manifest.json", allow_controlled_test=True)
+            self.assertEqual(loaded["transaction"]["transaction_id"], transaction["transaction_id"])
+            self.assertEqual(hashlib.sha256(loaded["journal_path"].read_bytes()).hexdigest(), transaction["journal_sha256"])
             copied = [path for path in review_root.rglob("*") if path.is_file()]
             self.assertEqual(len(copied), len(transaction["files"]))
             self.assertTrue(all(hashlib.sha256((review_root / item["path"]).read_bytes()).hexdigest() == item["sha256"]
                                 for item in transaction["files"]))
+            code2, replay = self.controlled_invoke("apply", request, review_root)
+            self.assertEqual((code2, replay["status"], replay["code"]), (0, "complete", "apply_complete"))
+            replayed = json.loads((apply_dir / "transaction-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(replayed["transaction_id"], transaction["transaction_id"])
+            self.assertEqual(list((manifest.parent / "review-vault-transactions").glob("*.jsonl")), [loaded["journal_path"]])
+
+    def test_apply_rejects_different_request_for_existing_stage_before_vault_write(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_stage_reuse_", dir=ROOT / "tests") as temporary:
+            root = Path(temporary)
+            manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
+            request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                          stage_id="review-same-id", allow_write=True)
+            first_code, first_output = self.controlled_invoke("apply", request, review_root)
+            self.assertEqual((first_code, first_output["status"]), (0, "complete"))
+            before = {path.relative_to(review_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in review_root.rglob("*") if path.is_file()}
+            changed = json.loads(request.read_text(encoding="utf-8"))
+            changed["target_scope"] = "different-scope"
+            other = root / "other-request.json"
+            other.write_text(json.dumps(changed), encoding="utf-8")
+            code, output = self.controlled_invoke("apply", other, review_root)
+            self.assertEqual((code, output["status"], output["code"]), (4, "conflict", "stage_request_conflict"))
+            after = {path.relative_to(review_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in review_root.rglob("*") if path.is_file()}
+            self.assertEqual(after, before)
+
+    def test_apply_rejects_partial_existing_stage_before_vault_write(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tmp_rvps_", dir=ROOT / "tests") as temporary:
+            root = Path(temporary)
+            manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
+            request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                          stage_id="review-partial", allow_write=True)
+            partial = manifest.parent / "workflow-stages" / "review-partial"
+            partial.mkdir(parents=True)
+            (partial / "partial.tmp").write_text("partial", encoding="utf-8")
+            code, output = self.controlled_invoke("apply", request, review_root)
+            self.assertEqual((code, output["status"], output["code"]), (4, "conflict", "stage_incomplete"))
+            self.assertEqual(list(review_root.iterdir()), [])
+
+    def test_transaction_loader_rejects_resigned_created_claim_for_preexisting_same_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_ownership_", dir=ROOT / "tests") as temporary:
+            root = Path(temporary)
+            manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
+            import audit_bundle
+            bundle = audit_bundle.load_bundle_stage(bundle_stage, allow_controlled_test=True)
+            staged = sorted((item for key, item in bundle["files"].items() if key.startswith("staging/")), key=str)
+            first_source = staged[0]
+            source_path = Path(first_source)
+            relative = source_path.relative_to(bundle_stage.parent / "staging")
+            preexisting = review_root / "audit-packages" / relative
+            preexisting.parent.mkdir(parents=True, exist_ok=True)
+            preexisting.write_bytes(source_path.read_bytes())
+            request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                          stage_id="review-owned", allow_write=True)
+            code, output = self.controlled_invoke("apply", request, review_root)
+            self.assertEqual((code, output["status"]), (0, "complete"))
+            stage_dir = manifest.parent / "workflow-stages" / "review-owned"
+            transaction_path = stage_dir / "transaction-manifest.json"
+            stage_path = stage_dir / "stage-manifest.json"
+            transaction = json.loads(transaction_path.read_text(encoding="utf-8"))
+            owned = next(item for item in transaction["files"] if item["path"].endswith(relative.as_posix()))
+            self.assertEqual(owned["action"], "same")
+            owned["action"] = "created"
+            transaction_bytes = json.dumps(transaction, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+            transaction_path.write_bytes(transaction_bytes)
+            stage = json.loads(stage_path.read_text(encoding="utf-8"))
+            output_record = next(item for item in stage["outputs"] if item["path"] == "transaction-manifest.json")
+            output_record["sha256"] = hashlib.sha256(transaction_bytes).hexdigest()
+            import workflow_contract
+            stage["manifest_sha256"] = workflow_contract.workflow_stage_sha256(stage)
+            stage_path.write_bytes(workflow_contract.canonical_json(stage))
+            import review_vault
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_transaction(stage_path, allow_controlled_test=True)
+            self.assertEqual(preexisting.read_bytes(), source_path.read_bytes())
 
     def test_verify_reads_user_decision_material_without_taking_ownership(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tmp_review_vault_verify_", dir=ROOT / "tests") as temporary:
@@ -185,6 +264,13 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual((code, verified["status"]), (0, "complete"))
             report = json.loads((manifest.parent / "workflow-stages" / "review-verify" / "verify-report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["user_materials"][0]["file_sha256"], hashlib.sha256(decision.read_bytes()).hexdigest())
+            import review_vault
+            verify_stage_path = manifest.parent / "workflow-stages" / "review-verify" / "stage-manifest.json"
+            loaded = review_vault.load_review_vault_verify_stage(verify_stage_path, allow_controlled_test=True)
+            self.assertEqual(loaded["user_materials"][0]["relative_path"], "audit-packages/review/decision.json")
+            decision.write_text('{"decision":"changed"}', encoding="utf-8")
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_verify_stage(verify_stage_path, allow_controlled_test=True)
             self.assertFalse(any(item["path"].endswith("decision.json") for item in json.loads(
                 (manifest.parent / "workflow-stages" / "review-apply" / "transaction-manifest.json").read_text(encoding="utf-8"))["files"]))
 

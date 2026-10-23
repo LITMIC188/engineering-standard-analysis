@@ -372,6 +372,31 @@ def _commit_apply_result(ctx: dict[str, Any], report: dict[str, Any], transactio
         {"transaction-manifest.json": canonical_json(transaction)}, extra_inputs)
 
 
+def _existing_apply_stage(ctx: dict[str, Any]) -> int | None:
+    stage_dir = resolve_workflow_stage_directory(ctx["job"], ctx["request"]["stage_id"])
+    if not stage_dir.exists():
+        return None
+    if is_link_or_reparse(stage_dir) or not stage_dir.is_dir() or not is_within(stage_dir.resolve(), ctx["job_dir"]):
+        raise ReviewVaultError("conflict", "stage_incomplete", "The requested apply stage path exists but is unsafe or incomplete.",
+                               "Preserve the stage directory and use a new stage_id after inspection.")
+    stage_path = stage_dir / "stage-manifest.json"
+    if not stage_path.is_file() or is_link_or_reparse(stage_path):
+        raise ReviewVaultError("conflict", "stage_incomplete", "The requested apply stage has no valid committed manifest.",
+                               "Preserve the partial stage and use a new stage_id after inspection.")
+    try:
+        stage = validate_workflow_stage(stage_path, expected_stage_type="review_vault_apply",
+            allow_controlled_test=ctx["request"]["allow_controlled_test"])
+    except WorkflowError as error:
+        raise ReviewVaultError("conflict", "stage_incomplete", "The existing apply stage is not a valid committed stage.",
+                               "Preserve the stage and use a new stage_id after inspection.") from error
+    if stage["manifest"].get("request_sha256") != hashlib.sha256(canonical_json(ctx["request"])).hexdigest():
+        raise ReviewVaultError("conflict", "stage_request_conflict", "The stage_id is already bound to a different apply request.",
+                               "Use a new stage_id for a different request.")
+    load_review_vault_transaction(stage_path, allow_controlled_test=ctx["request"]["allow_controlled_test"])
+    names = [item["path"] for item in stage["manifest"]["outputs"]]
+    return _say("complete", "apply_complete", [*names, "stage-manifest.json"], [])
+
+
 def _make_directories(root: Path, relative_parent: PurePosixPath, created: list[str]) -> None:
     current = root
     for component in relative_parent.parts:
@@ -422,6 +447,9 @@ def _rollback_created(ctx: dict[str, Any], created_files: list[dict[str, Any]],
 
 def apply(request: dict[str, Any], request_path: Path) -> int:
     ctx = _load_context("apply", request, request_path)
+    existing = _existing_apply_stage(ctx)
+    if existing is not None:
+        return existing
     if any(item["action"] == "conflict" for item in ctx["files"]):
         status, code = "conflict", "existing_content_conflict"
         next_steps = ["Resolve target conflicts and retry with a new stage_id."]
@@ -538,10 +566,12 @@ def apply(request: dict[str, Any], request_path: Path) -> int:
     return _say(status, code, outputs, next_steps)
 
 
-def _load_transaction(ctx: dict[str, Any]) -> tuple[dict[str, Any], Path]:
-    stage_path = resolve_local_path(ctx["request"]["transaction_stage_manifest_path"], require_exists=True)
+def load_review_vault_transaction(stage_manifest_path: str | Path, *,
+                                  allow_controlled_test: bool = False) -> dict[str, Any]:
+    """Validate and load an immutable committed review-Vault apply transaction."""
+    stage_path = resolve_local_path(str(stage_manifest_path), require_exists=True)
     stage = validate_workflow_stage(stage_path, expected_stage_type="review_vault_apply",
-                                    allow_controlled_test=ctx["request"]["allow_controlled_test"])
+                                    allow_controlled_test=allow_controlled_test)
     if stage["manifest"].get("stage_type") != "review_vault_apply":
         raise ReviewVaultError("rejected", "transaction_stage_type_mismatch", "The supplied stage is not a committed review Vault apply stage.",
                                "Provide the committed stage-manifest.json from apply.")
@@ -553,11 +583,120 @@ def _load_transaction(ctx: dict[str, Any]) -> tuple[dict[str, Any], Path]:
                                "Preserve the apply evidence and investigate the changed transaction manifest.")
     transaction = load_json(transaction_path)
     validate_workflow_document(transaction, "review_vault_transaction_manifest")
+    if transaction["state"] != "committed":
+        raise ReviewVaultError("blocked", "transaction_not_committed", "Only a committed apply transaction can be consumed downstream.",
+                               "Inspect the apply stage state and complete or recover it before downstream use.")
+    stage_record = stage["manifest"]
+    job = stage["job"]
+    stage_inputs = {item["role"]: item["path"] for item in stage_record["inputs"]}
+    request_path = resolve_local_path(stage_inputs.get("request", ""), require_exists=True)
+    apply_request = load_workflow_request(request_path, "review_vault_request")
+    if (hashlib.sha256(canonical_json(apply_request)).hexdigest() != stage_record["request_sha256"]
+            or apply_request["stage_id"] != stage_record["stage_id"]):
+        raise ReviewVaultError("conflict", "transaction_request_changed", "The apply request does not match its committed stage identity.",
+                               "Preserve the stage and inspect its request binding.")
+    context = _load_context("apply", apply_request, request_path)
+    if (not _same_path(Path(transaction["review_vault_root"]), context["review_root"])
+            or transaction["target_scope"] != context["scope"].as_posix()
+            or transaction["vault_name"] != context["vault_name"]
+            or transaction["test_only"] != context["test_only"]):
+        raise ReviewVaultError("conflict", "transaction_request_mismatch", "The transaction root, scope, vault, or evidence class does not match its committed request.",
+                               "Preserve the stage and inspect the transaction identity.")
+    expected_inputs = {item["role"]: item for item in _stage_inputs(context)}
+    actual_inputs = {item["role"]: item for item in stage_record["inputs"]}
+    if (set(expected_inputs) != set(actual_inputs)
+            or any(expected_inputs[key] != actual_inputs[key] for key in expected_inputs)):
+        raise ReviewVaultError("conflict", "transaction_stage_inputs_changed", "The apply stage inputs do not match its validated request and current bundle.",
+                               "Preserve the stage and regenerate it from the unchanged committed inputs.")
+    if (transaction["job_id"] != stage_record["job_id"]
+            or transaction["bundle_stage_manifest_path"] != stage_inputs.get("bundle_stage_manifest")):
+        raise ReviewVaultError("rejected", "transaction_identity_mismatch", "The transaction does not match the committed apply stage inputs.",
+                               "Use the transaction manifest from the matching apply stage.")
     journal_path = resolve_local_path(transaction["journal_path"], require_exists=True)
-    if (not is_within(journal_path, ctx["job_dir"]) or is_link_or_reparse(journal_path)
+    if (not is_within(journal_path, job["job_dir"]) or is_link_or_reparse(journal_path)
             or not journal_path.is_file() or hash_file(journal_path) != transaction["journal_sha256"]):
         raise ReviewVaultError("conflict", "transaction_journal_changed", "The immutable apply journal is missing, outside the job, or changed.",
                                "Preserve all transaction evidence and inspect the journal before proceeding.")
+    try:
+        events = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines() if line]
+    except (OSError, ValueError) as error:
+        raise ReviewVaultError("conflict", "transaction_journal_invalid", "The immutable apply journal is not valid JSON Lines.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.") from error
+    if not events or events[0].get("event") != "transaction_started":
+        raise ReviewVaultError("conflict", "transaction_journal_invalid", "The apply journal has no valid transaction start record.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.")
+    started = events[0]
+    if (started.get("transaction_id") != transaction["transaction_id"]
+            or started.get("bundle_stage_manifest_path") != transaction["bundle_stage_manifest_path"]
+            or started.get("review_vault_root") != transaction["review_vault_root"]
+            or started.get("target_scope") != transaction["target_scope"]):
+        raise ReviewVaultError("conflict", "transaction_journal_identity_mismatch", "The journal start record does not match the transaction identity.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.")
+    journal_files = {item.get("path"): item for item in started.get("files", []) if isinstance(item, dict)}
+    transaction_files = {item["path"]: item for item in transaction["files"]}
+    if set(journal_files) != set(transaction_files) or len(journal_files) != len(started.get("files", [])):
+        raise ReviewVaultError("conflict", "transaction_journal_files_mismatch", "The transaction file set does not match the immutable journal start record.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.")
+    ownership: dict[str, str] = {}
+    started_paths: set[str] = set()
+    for event in events[1:]:
+        event_name = event.get("event")
+        path = event.get("path")
+        if event_name == "file_create_started":
+            if path in started_paths or path in ownership or path not in journal_files or event.get("sha256") != journal_files[path].get("sha256"):
+                raise ReviewVaultError("conflict", "transaction_journal_ownership_mismatch", "Journal file ownership events are duplicated or inconsistent.",
+                                       "Preserve all transaction evidence and inspect the journal before proceeding.")
+            started_paths.add(path)
+        elif event_name in {"file_created", "idempotent_target"}:
+            action = "created" if event_name == "file_created" else "same"
+            if (path in ownership or path not in journal_files or event.get("sha256") != journal_files[path].get("sha256")
+                    or (action == "created" and path not in started_paths)
+                    or (action == "same" and path in started_paths)):
+                raise ReviewVaultError("conflict", "transaction_journal_ownership_mismatch", "Journal file ownership events are duplicated or inconsistent.",
+                                       "Preserve all transaction evidence and inspect the journal before proceeding.")
+            started_paths.discard(path)
+            ownership[path] = action
+        elif event_name == "cli_readback":
+            if path not in journal_files or event.get("sha256") != journal_files[path].get("sha256"):
+                raise ReviewVaultError("conflict", "transaction_journal_readback_mismatch", "Journal CLI readback evidence does not match the transaction file set.",
+                                       "Preserve all transaction evidence and inspect the journal before proceeding.")
+        else:
+            raise ReviewVaultError("conflict", "transaction_journal_invalid", "The committed transaction journal contains an unsupported event.",
+                                   "Preserve all transaction evidence and inspect the journal before proceeding.")
+    if started_paths:
+        raise ReviewVaultError("conflict", "transaction_journal_incomplete", "The journal contains unfinished file creation events.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.")
+    for path, item in transaction_files.items():
+        journal_item = journal_files[path]
+        if (item["action"] != ownership.get(path) or item["sha256"] != journal_item.get("sha256")
+                or item["before_sha256"] != journal_item.get("before_sha256")):
+            raise ReviewVaultError("conflict", "transaction_journal_ownership_mismatch", "Transaction ownership does not match immutable journal file events.",
+                                   "Preserve all transaction evidence and inspect the journal before proceeding.")
+        expected = next((value for value in context["files"] if value["path"] == path), None)
+        if expected is None or item["source_path"] != expected["source_path"] or item["sha256"] != expected["sha256"]:
+            raise ReviewVaultError("conflict", "transaction_bundle_files_mismatch", "Transaction file identity does not match the current committed bundle.",
+                                   "Preserve the stage and regenerate from the unchanged bundle.")
+    if set(ownership) != set(transaction_files):
+        raise ReviewVaultError("conflict", "transaction_journal_ownership_mismatch", "The journal does not prove ownership for every transaction file.",
+                               "Preserve all transaction evidence and inspect the journal before proceeding.")
+    report_path = stage_path.parent / "apply-report.json"
+    apply_report = load_json(report_path)
+    validate_workflow_document(apply_report, "review_vault_report")
+    if (apply_report.get("transaction_id") != transaction["transaction_id"]
+            or apply_report.get("review_vault_root") != transaction["review_vault_root"]
+            or apply_report.get("target_scope") != transaction["target_scope"]
+            or apply_report.get("bundle_stage_manifest_path") != transaction["bundle_stage_manifest_path"]):
+        raise ReviewVaultError("conflict", "transaction_report_mismatch", "The apply report is not bound to this transaction.",
+                               "Preserve the stage and inspect the apply evidence.")
+    return {"stage": stage, "transaction": transaction, "transaction_path": transaction_path,
+            "journal_path": journal_path, "test_only": transaction["test_only"]}
+
+
+def _load_transaction(ctx: dict[str, Any]) -> tuple[dict[str, Any], Path]:
+    loaded = load_review_vault_transaction(ctx["request"]["transaction_stage_manifest_path"],
+        allow_controlled_test=ctx["request"]["allow_controlled_test"])
+    transaction = loaded["transaction"]
+    transaction_path = loaded["transaction_path"]
     if transaction["job_id"] != ctx["job_manifest"]["job_id"] or transaction["bundle_stage_manifest_path"] != str(ctx["bundle_manifest_path"]):
         raise ReviewVaultError("rejected", "transaction_identity_mismatch", "The transaction belongs to a different job or audit bundle.",
                                "Use the apply transaction created for this exact job and bundle.")
@@ -613,6 +752,80 @@ def verify(request: dict[str, Any], request_path: Path) -> int:
                      user_materials=materials)
     outputs = _commit_report(ctx, "verify", report, extra_inputs={"transaction_manifest": transaction_path})
     return _say(status, code, outputs, next_steps)
+
+
+def load_review_vault_verify_stage(stage_manifest_path: str | Path, *,
+                                   allow_controlled_test: bool = False) -> dict[str, Any]:
+    """Validate a verify stage and recheck current bytes for every recorded user material."""
+    stage_path = resolve_local_path(str(stage_manifest_path), require_exists=True)
+    stage = validate_workflow_stage(stage_path, expected_stage_type="review_vault_verify",
+                                    allow_controlled_test=allow_controlled_test)
+    record = stage["manifest"]
+    inputs = {item["role"]: item for item in record["inputs"]}
+    request_path = resolve_local_path(inputs["request"]["path"], require_exists=True)
+    request = load_workflow_request(request_path, "review_vault_request")
+    if (hashlib.sha256(canonical_json(request)).hexdigest() != record["request_sha256"]
+            or request["stage_id"] != record["stage_id"] or not request.get("transaction_stage_manifest_path")):
+        raise ReviewVaultError("conflict", "verify_request_binding_mismatch", "The verify request does not match its immutable stage binding.",
+                               "Preserve the verify evidence and inspect its request stage.")
+    context = _load_context("verify", request, request_path)
+    bundle_path = resolve_local_path(inputs["bundle_stage_manifest"]["path"], require_exists=True)
+    transaction_stage_path = resolve_local_path(request["transaction_stage_manifest_path"], require_exists=True)
+    transaction = load_review_vault_transaction(transaction_stage_path, allow_controlled_test=allow_controlled_test)
+    transaction_value = transaction["transaction"]
+    expected_inputs = {"request", "job_manifest", "bundle_stage_manifest", "job_policy", "transaction_manifest"}
+    if set(inputs) != expected_inputs or inputs["transaction_manifest"]["path"] != str(transaction["transaction_path"]):
+        raise ReviewVaultError("conflict", "verify_inputs_mismatch", "The verify stage inputs do not match the bound apply transaction.",
+                               "Preserve the verify evidence and inspect its stage inputs.")
+    expected_stage_inputs = {item["role"]: item for item in _stage_inputs(
+        context, {"transaction_manifest": transaction["transaction_path"]})}
+    if any(expected_stage_inputs.get(role) != item for role, item in inputs.items()):
+        raise ReviewVaultError("conflict", "verify_input_hash_mismatch", "A verify stage input no longer matches its committed request or transaction.",
+                               "Preserve the stage and inspect its recorded input hashes.")
+    outputs = {item["path"]: item for item in record["outputs"]}
+    report_path = stage_path.parent / "verify-report.json"
+    if "verify-report.json" not in outputs or not report_path.is_file() or hash_file(report_path) != outputs["verify-report.json"]["sha256"]:
+        raise ReviewVaultError("conflict", "verify_report_changed", "The committed verify report is missing or changed.",
+                               "Preserve the stage and inspect the report hash.")
+    report = load_json(report_path)
+    validate_workflow_document(report, "review_vault_report")
+    if report["status"] != "complete":
+        raise ReviewVaultError("blocked", "verify_stage_not_complete", "Only a complete verify report can provide downstream user-material evidence.",
+                               "Resolve verify conflicts and create a new complete verify stage.")
+    expected_root = transaction_value["review_vault_root"]
+    expected_bundle_hash = hash_file(bundle_path)
+    if (report["command"] != "verify" or report["job_id"] != record["job_id"]
+            or report["stage_id"] != record["stage_id"] or report["review_vault_root"] != expected_root
+            or report["target_scope"] != transaction_value["target_scope"]
+            or report["bundle_stage_manifest_path"] != str(bundle_path)
+            or report.get("transaction_id") != transaction_value["transaction_id"]
+            or resolve_local_path(report["transaction_stage_manifest_path"], require_exists=True) != transaction_stage_path):
+        raise ReviewVaultError("conflict", "verify_transaction_binding_mismatch", "The verify report is not bound to this job, bundle, root, scope, and apply transaction.",
+                               "Preserve the verify evidence and inspect its transaction binding.")
+    materials = report["user_materials"]
+    for material in materials:
+        if (material["review_vault_root"] != expected_root
+                or material["transaction_id"] != transaction_value["transaction_id"]
+                or material["bundle_identity_sha256"] != expected_bundle_hash
+                or material["evidence_kind"] != ("test_only" if transaction["test_only"] else "actual")):
+            raise ReviewVaultError("conflict", "verify_material_identity_mismatch", "User-material evidence identity does not match the apply transaction.",
+                                   "Preserve the evidence and inspect its bundle and transaction identity.")
+        relative = _safe_relative(material["relative_path"])
+        if not relative.is_relative_to(_safe_relative(transaction_value["target_scope"])):
+            raise ReviewVaultError("rejected", "verify_material_outside_scope", "A user-material proof is outside the transaction target scope.",
+                                   "Re-run verify with materials contained by the exact target scope.")
+        absolute = _inside(Path(expected_root), relative, require_file=True)
+        if (str(absolute) != material["path"] or hash_file(absolute) != material["file_sha256"]
+                or material["file_sha256"] != material["readback_sha256"]):
+            raise ReviewVaultError("conflict", "verify_material_bytes_changed", "A user-material file changed after CLI readback or no longer matches its proof.",
+                                   "Re-run verify against current bytes before consuming this evidence.")
+        cli = material["cli_identity"]
+        if (cli["vault_root"] != expected_root or cli["vault_name"] != transaction_value["vault_name"]
+                or cli["executable"] != request.get("obsidian_executable", "obsidian")):
+            raise ReviewVaultError("conflict", "verify_cli_identity_mismatch", "User-material proof names a different CLI or Vault identity.",
+                                   "Preserve the evidence and inspect its CLI identity fields.")
+    return {"stage": stage, "report": report, "transaction": transaction,
+            "user_materials": materials, "test_only": transaction["test_only"]}
 
 
 def rollback(request: dict[str, Any], request_path: Path) -> int:
