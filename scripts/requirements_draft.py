@@ -27,13 +27,13 @@ def response(status: str, code: str, files: list[str] | None = None) -> int:
     print(json.dumps({"status":status,"code":code,"output_files":files or [],"next_steps":[] if status=="complete" else ["Inspect the source and task evidence; retry with a new stage_id."]},ensure_ascii=False,sort_keys=True))
     return {"complete":0,"blocked":2,"rejected":3,"conflict":4}[status]
 
-def current_scope(manifest_path: Path, advance_path: Path, candidate_path: Path, block_ids: list[str], *, source_mode: str, allow_controlled_test: bool) -> dict[str,Any]:
+def current_scope(manifest_path: Path, advance_path: Path, candidate_path: Path, block_ids: list[str], *, source_mode: str, allow_controlled_test: bool, quality_purpose: str="ordinary_consume") -> dict[str,Any]:
     if source_mode=="ready":
-        quality=validate_current_quality_chain(manifest_path,advance_path,candidate_path,block_ids,allow_controlled_test=allow_controlled_test)
+        quality=validate_current_quality_chain(manifest_path,advance_path,candidate_path,block_ids,allow_controlled_test=allow_controlled_test,consumer_stage="requirements",quality_purpose=quality_purpose)
         if set(block_ids)!={block["block_id"] for block in quality["blocks"]}: raise WorkflowError("scope_mismatch","Requirements task scope must equal the full ready_for_draft scope.")
         return quality
     if source_mode!="pending_review": raise WorkflowError("source_mode_invalid","source_mode must be ready or pending_review.")
-    return validate_pending_review_scope(manifest_path,advance_path,candidate_path,block_ids,allow_controlled_test=allow_controlled_test)
+    return validate_pending_review_scope(manifest_path,advance_path,candidate_path,block_ids,allow_controlled_test=allow_controlled_test,quality_purpose=quality_purpose)
 
 def _export(path: Path) -> int:
     req=load_workflow_request(path,"requirements_draft_export_request")
@@ -164,7 +164,8 @@ def _import(path: Path) -> int:
     quality=current_scope(Path(task["manifest_path"]),Path(task["source_advance_manifest_path"]),Path(task["candidate_stage_manifest_path"]),task["block_ids"],source_mode=task["source_mode"],allow_controlled_test=req["allow_controlled_test"])
     expected_input=sha(canonical_json({"blocks":task["blocks"],"job_id":task["job_id"],"input_identity":task["input_identity"],"source_sha256":task["source_sha256"],"dependencies":task["dependencies"]}))
     expected_request=sha(canonical_json({k:v for k,v in task.items() if k not in {"request_sha256","manifest_path","source_advance_manifest_path","candidate_stage_manifest_path","allow_controlled_test"}}))
-    if quality["blocks"]!=task["blocks"] or quality["dependency_hashes"]!=task["dependencies"] or expected_input!=task["input_sha256"] or expected_request!=task["request_sha256"]: raise WorkflowError("stale_task","Source, upstream stage or task scope changed after export; export a new task.")
+    from workflow_contract import workflow_dependencies_match
+    if quality["blocks"]!=task["blocks"] or not workflow_dependencies_match(quality["dependency_hashes"],task["dependencies"],quality_events_present=quality["quality_events_present"]) or expected_input!=task["input_sha256"] or expected_request!=task["request_sha256"]: raise WorkflowError("stale_task","Source, upstream stage or task scope changed after export; export a new task.")
     result_path=resolve_local_path(req["result_path"],require_exists=True); result=load_workflow_request(result_path,"requirements_draft_result")
     if result["task_id"]!=task["task_id"] or result["task_kind"]!="requirements" or result["request_sha256"]!=task["request_sha256"] or result["input_sha256"]!=task["input_sha256"]: raise WorkflowError("result_task_mismatch","Result does not match its exported task.")
     if result["producer"]["model"]!=task["expected_producer"]["model"] or result["producer"]["effort"]!=task["expected_producer"]["effort"]: raise WorkflowError("producer_mismatch","Result producer differs from the exported expectation.")
@@ -199,7 +200,8 @@ def _import(path: Path) -> int:
     record=build_workflow_stage_record(job=job,stage_id=req["stage_id"],stage_type="requirements_import",request=req,inputs=inputs,outputs=[{"path":k,"sha256":sha(v)} for k,v in sorted(out.items())]); created=commit_workflow_stage(stage_dir=stage_dir,record=record,output_bytes=out)
     return response("complete","imported" if created else "idempotent",[*out,"stage-manifest.json"])
 
-def load_requirements_stage(stage_manifest_path: Path, *, allow_controlled_test: bool=False) -> dict[str,Any]:
+def load_requirements_stage(stage_manifest_path: Path, *, allow_controlled_test: bool=False,
+                            quality_purpose: str="ordinary_consume") -> dict[str,Any]:
     """Typed consumer for a committed requirements draft and its risk queue."""
     stage=validate_workflow_stage(stage_manifest_path,expected_stage_type="requirements_import",allow_controlled_test=allow_controlled_test)
     req=load_workflow_request(stage["output_paths"]["requirements.json"],"requirements_draft_document")
@@ -233,10 +235,11 @@ def load_requirements_stage(stage_manifest_path: Path, *, allow_controlled_test:
     raw_path=resolve_local_path(trace_value["raw_record"]["path"],require_exists=True)
     if set(roles)!={"task_stage_manifest","result","trace","trace_raw_record"} or resolve_local_path(roles["trace"],require_exists=True)!=trace_path or resolve_local_path(roles["trace_raw_record"],require_exists=True)!=raw_path:
         raise WorkflowError("task_lineage_invalid","Import stage roles do not exactly bind the task, result, trace and raw record.")
-    quality=current_scope(Path(task["manifest_path"]),Path(task["source_advance_manifest_path"]),Path(task["candidate_stage_manifest_path"]),task["block_ids"],source_mode=task["source_mode"],allow_controlled_test=allow_controlled_test)
+    quality=current_scope(Path(task["manifest_path"]),Path(task["source_advance_manifest_path"]),Path(task["candidate_stage_manifest_path"]),task["block_ids"],source_mode=task["source_mode"],allow_controlled_test=allow_controlled_test,quality_purpose=quality_purpose)
     scope_hash=sha(canonical_json({"blocks":task["blocks"],"job_id":task["job_id"],"input_identity":task["input_identity"],"source_sha256":task["source_sha256"],"dependencies":task["dependencies"]}))
     request_hash=sha(canonical_json({k:v for k,v in task.items() if k not in {"request_sha256","manifest_path","source_advance_manifest_path","candidate_stage_manifest_path","allow_controlled_test"}}))
-    if task["task_id"]!=result_doc["task_id"] or quality["blocks"]!=task["blocks"] or quality["dependency_hashes"]!=task["dependencies"] or scope_hash!=task["input_sha256"] or request_hash!=task["request_sha256"]: raise WorkflowError("stale_task","Requirements draft no longer matches current source scope.")
+    from workflow_contract import workflow_dependencies_match
+    if task["task_id"]!=result_doc["task_id"] or quality["blocks"]!=task["blocks"] or not workflow_dependencies_match(quality["dependency_hashes"],task["dependencies"],quality_events_present=quality["quality_events_present"],quality_purpose=quality_purpose) or scope_hash!=task["input_sha256"] or request_hash!=task["request_sha256"]: raise WorkflowError("stale_task","Requirements draft no longer matches current source scope.")
     if any(task.get(key)!=quality["job"]["manifest"].get(key) for key in identity_keys):
         raise WorkflowError("task_lineage_invalid","Exported task identity no longer matches its registered source.")
     if not validate_task_execution(task,imported_result,task_stage): raise WorkflowError("trace_missing","Requirements import has no bound task execution evidence.")
@@ -260,7 +263,7 @@ def main(argv: list[str]|None=None)->int:
     try:
         path=resolve_local_path(str(a.request if a.request.is_absolute() else Path.cwd()/a.request),require_exists=True)
         return _export(path) if a.command=="export" else _import(path)
-    except WorkflowError as e: return response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","attempt_conflict"} else "blocked" if e.code in {"controlled_test_forbidden","block_not_ready"} else "rejected",e.code)
+    except WorkflowError as e: return response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","attempt_conflict"} else "blocked" if e.code in {"controlled_test_forbidden","block_not_ready","quality_paused","control_lock_held","control_chain_invalid"} else "rejected",e.code)
     except ContractError as e: return response("conflict" if e.code in {"source_hash_mismatch","policy_hash_mismatch","snapshot_recomputation_mismatch","stage_registration_mismatch","input_changed"} else "blocked" if e.code in {"controlled_test_forbidden","machine_validation_blocked"} else "rejected",e.code)
     except (OSError,ValueError,KeyError,TypeError): return response("rejected","filesystem_or_manifest_error")
 if __name__=="__main__": raise SystemExit(main())

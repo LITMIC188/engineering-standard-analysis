@@ -222,7 +222,8 @@ def _hash_bytes(contents: bytes) -> str:
 
 def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_path: Path,
                                    candidate_stage_manifest_path: Path, block_ids: list[str], *,
-                                   allow_controlled_test: bool) -> dict[str, Any]:
+                                   allow_controlled_test: bool, consumer_stage: str,
+                                   quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     from source_advance import _recompute_committed
     from source_contract import validate_stage
 
@@ -253,13 +254,22 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
         raise WorkflowError("controlled_test_forbidden", "Controlled tasks require synthetic input and explicit authorization.")
     if input_kind == "synthetic" and not allow_controlled_test:
         raise WorkflowError("controlled_test_forbidden", "Synthetic source tasks require explicit allow_controlled_test authorization.")
-    controls = job["job_dir"] / "control-events"
-    if controls.exists():
-        if not controls.is_dir() or not any(controls.iterdir()):
-            raise WorkflowError("control_chain_invalid", "Existing control-events state is incomplete or unsupported.")
-        raise WorkflowError("control_chain_unsupported", "Control-event state exists but cannot be safely reconstructed by this workflow version.")
+    from quality_control import assert_quality_consumable, resolve_quality_control
+    if quality_purpose == "diagnostic_recheck":
+        # This fixed historical-verification path is only for reconstructing an
+        # already committed consumer while the outer quality resolver validates
+        # the append-only chain. Re-entering that resolver here would recurse.
+        # Callers cannot use this signature as ordinary-consumption authority.
+        quality_epoch = hashlib.sha256(canonical_json([])).hexdigest()
+        control = {"events": ["diagnostic chain validation is owned by the outer resolver"]}
+    elif quality_purpose == "ordinary_consume":
+        control = resolve_quality_control(job["manifest_path"], stage_kind=consumer_stage)
+        quality_epoch = assert_quality_consumable(job["manifest_path"], stage_kind=consumer_stage)
+    else:
+        raise WorkflowError("quality_purpose_invalid", "Unknown fixed quality-check purpose.")
     candidate_record = candidate_stage["manifest"]
-    deps = {"source_advance_manifest": hash_file(advance_path), "candidate_stage_manifest": hash_file(candidate_path)}
+    deps = {"source_advance_manifest": hash_file(advance_path), "candidate_stage_manifest": hash_file(candidate_path),
+            f"quality_epoch:{consumer_stage}": quality_epoch}
     for kind, files in (("advance", _recompute_output_paths(stage_dir)), ("candidate", candidate_stage["output_paths"])):
         for name, path in files.items():
             deps[f"{kind}:{name}"] = hash_file(path)
@@ -267,12 +277,14 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
             "blocks": [block_map[block_id] for block_id in block_ids], "input_kind": input_kind,
             "execution_kind": execution_kind, "test_only": test_only, "dependency_hashes": dict(sorted(deps.items())),
             "candidate_manifest": candidate_record, "advance_manifest_path": advance_path,
-            "candidate_manifest_path": candidate_path}
+            "candidate_manifest_path": candidate_path, "quality_epoch": quality_epoch,
+            "quality_events_present": bool(control["events"]), "quality_purpose": quality_purpose}
 
 
 def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_path: Path,
                                   candidate_stage_manifest_path: Path, block_ids: list[str], *,
-                                  allow_controlled_test: bool) -> dict[str, Any]:
+                                  allow_controlled_test: bool,
+                                  quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     """Validate an explicit candidate-only scope while preserving its pending-review status."""
     from source_advance import _recompute_committed
     from source_contract import validate_stage
@@ -281,11 +293,15 @@ def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_p
     job = validate_workflow_job(manifest_path)
     advance_path = resolve_local_path(str(source_advance_manifest_path), require_exists=True)
     candidate_path = resolve_local_path(str(candidate_stage_manifest_path), require_exists=True)
-    controls = job["job_dir"] / "control-events"
-    if controls.exists():
-        if not controls.is_dir() or not any(controls.iterdir()):
-            raise WorkflowError("control_chain_invalid", "Existing control-events state is incomplete or unsupported.")
-        raise WorkflowError("control_chain_unsupported", "Pending-review scope cannot bypass an active or unrecognized quality-control chain.")
+    from quality_control import assert_quality_consumable, resolve_quality_control
+    if quality_purpose == "diagnostic_recheck":
+        quality_epoch = hashlib.sha256(canonical_json([])).hexdigest()
+        control = {"events": ["diagnostic chain validation is owned by the outer resolver"]}
+    elif quality_purpose == "ordinary_consume":
+        control = resolve_quality_control(job["manifest_path"], stage_kind="requirements")
+        quality_epoch = assert_quality_consumable(job["manifest_path"], stage_kind="requirements")
+    else:
+        raise WorkflowError("quality_purpose_invalid", "Unknown fixed quality-check purpose.")
     _, draft = _recompute_committed(job["manifest_path"], advance_path, job["manifest"])
     advance = validate_workflow_source_stage(advance_path)
     roles = {item.get("role"): item.get("path") for item in advance.get("inputs", []) if isinstance(item, dict)}
@@ -309,8 +325,9 @@ def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_p
     return {"job": job, "draft": draft, "candidate": candidate, "candidate_manifest": candidate_stage,
             "blocks": [block_map[block_id] for block_id in block_ids], "input_kind": input_kind,
             "execution_kind": execution_kind, "test_only": bool(input_kind == "synthetic" or execution_kind == "controlled_test"),
-            "dependency_hashes": dict(sorted(dependencies.items())), "advance_manifest_path": advance_path,
-            "candidate_manifest_path": candidate_path, "source_mode": "pending_review"}
+            "dependency_hashes": dict(sorted({**dependencies, "quality_epoch:requirements": quality_epoch}.items())), "quality_epoch": quality_epoch, "advance_manifest_path": advance_path,
+            "candidate_manifest_path": candidate_path, "source_mode": "pending_review",
+            "quality_events_present": bool(control["events"]), "quality_purpose": quality_purpose}
 
 
 def validate_workflow_source_stage(manifest_path: Path) -> dict[str, Any]:
@@ -322,3 +339,19 @@ def validate_workflow_source_stage(manifest_path: Path) -> dict[str, Any]:
 
 def _recompute_output_paths(stage_dir: Path) -> dict[str, Path]:
     return {name: stage_dir / name for name in ("machine-snapshot.json", "draft-input.json")}
+
+
+def workflow_dependencies_match(current: dict[str, str], saved: dict[str, str], *, quality_events_present: bool,
+                               quality_purpose: str = "ordinary_consume") -> bool:
+    """Allow pre-quality dependency signatures only while the chain has no events."""
+    if quality_purpose == "diagnostic_recheck":
+        strip_epoch = lambda values: {key: value for key, value in values.items() if not key.startswith("quality_epoch:")}
+        return strip_epoch(current) == strip_epoch(saved)
+    if quality_purpose != "ordinary_consume":
+        return False
+    if current == saved:
+        return True
+    if quality_events_present or any(key.startswith("quality_epoch:") for key in saved):
+        return False
+    legacy = {key: value for key, value in current.items() if not key.startswith("quality_epoch:")}
+    return legacy == saved
