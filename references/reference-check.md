@@ -1,0 +1,9 @@
+# Reference check
+
+`python scripts/reference_check.py check --request request.json` checks a local, explicitly supplied reference catalog against the registered job, the recomputed source-review stage, and a recomputed requirements stage. The request uses `schemas/reference_check_request.schema.json`; catalog entries use `schemas/reference_check_catalog.schema.json`. Set `allow_controlled_test` only for controlled synthetic fixtures; it defaults to false by policy and is part of the committed request identity.
+
+Each catalog row ties one cited `standard_id`, `edition`, and `clause` to a requirement ID and an exact source span. The quote must contain the stated citation, and the span must equal one of that requirement's source spans. A local material counts as `available_unreviewed` only when it is marked `user_provided`, exists, its SHA-256 matches, and the catalog's file standard and edition exactly match the cited standard and edition. Controlled fixtures, missing/unknown editions, changed files, and mismatches remain `not_assessable`; a material match never says the clause was checked or approved.
+
+The optional `historical_reference_list_path` accepts only an actual list in the reference-check history schema. The report compares its `(standard_id, edition, clause)` tuples with the catalog and reports both differences without assuming a target count.
+
+The stage writes `reference-report.json` and `cards.json`. `load_reference_stage(Path(...), allow_controlled_test=False)` validates stage lineage, re-runs both typed upstream loaders and the catalog comparison, and checks that committed output bytes still match. For synthetic fixtures, pass `allow_controlled_test=True` to match the committed request. It returns `stage`, `reference_report`, `cards`, `open_cards`, and `affected_package_ids`; each open card contains affected requirement IDs, package topic IDs, citation span locations, and related source-review card IDs.
