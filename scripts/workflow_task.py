@@ -88,7 +88,8 @@ def _export(request_path: Path) -> int:
     return _response("complete", "exported" if created else "idempotent", [*output_bytes, "stage-manifest.json"])
 
 
-def _check_trace(task: dict[str, Any], result: dict[str, Any], task_stage: dict[str, Any]) -> bool:
+def validate_task_execution(task: dict[str, Any], result: dict[str, Any], task_stage: dict[str, Any] | None = None) -> bool:
+    """Validate a task's bound execution trace for any supported task kind."""
     refs = result.get("evidence_refs")
     if not isinstance(refs, list) or not refs:
         return False
@@ -102,7 +103,10 @@ def _check_trace(task: dict[str, Any], result: dict[str, Any], task_stage: dict[
         raise WorkflowError("trace_invalid", "Execution trace file is missing or its byte hash changed.")
     trace = load_workflow_request(trace_path, "workflow_trace")
     expected_content_hash = _sha(canonical_json(result["result"]))
-    for key, expected in (("task_id", task["task_id"]), ("task_kind", "translation"),
+    task_kind = task["task_kind"]
+    if task_kind not in {"translation", "requirements"}:
+        raise WorkflowError("task_kind_unsupported", "No execution trace contract is defined for this task kind.")
+    for key, expected in (("task_id", task["task_id"]), ("task_kind", task_kind),
         ("request_sha256", task["request_sha256"]), ("result_content_sha256", expected_content_hash),
         ("model", task["expected_producer"]["model"]), ("effort", task["expected_producer"]["effort"])):
         if trace.get(key) != expected:
@@ -132,6 +136,11 @@ def _check_trace(task: dict[str, Any], result: dict[str, Any], task_stage: dict[
     if trace["capture_method"] == "user_export" and raw_value.get("user_confirmed") is not True:
         raise WorkflowError("user_export_unconfirmed", "A user-exported record requires explicit confirmation in the bound record.")
     return True
+
+
+def _check_trace(task: dict[str, Any], result: dict[str, Any], task_stage: dict[str, Any]) -> bool:
+    """Compatibility wrapper retained for existing translation callers."""
+    return validate_task_execution(task, result, task_stage)
 
 
 def _import(request_path: Path) -> int:

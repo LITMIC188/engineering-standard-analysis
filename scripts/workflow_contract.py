@@ -270,6 +270,49 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
             "candidate_manifest_path": candidate_path}
 
 
+def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_path: Path,
+                                  candidate_stage_manifest_path: Path, block_ids: list[str], *,
+                                  allow_controlled_test: bool) -> dict[str, Any]:
+    """Validate an explicit candidate-only scope while preserving its pending-review status."""
+    from source_advance import _recompute_committed
+    from source_contract import validate_stage
+    from source_review import _validate_candidate
+
+    job = validate_workflow_job(manifest_path)
+    advance_path = resolve_local_path(str(source_advance_manifest_path), require_exists=True)
+    candidate_path = resolve_local_path(str(candidate_stage_manifest_path), require_exists=True)
+    controls = job["job_dir"] / "control-events"
+    if controls.exists():
+        if not controls.is_dir() or not any(controls.iterdir()):
+            raise WorkflowError("control_chain_invalid", "Existing control-events state is incomplete or unsupported.")
+        raise WorkflowError("control_chain_unsupported", "Pending-review scope cannot bypass an active or unrecognized quality-control chain.")
+    _, draft = _recompute_committed(job["manifest_path"], advance_path, job["manifest"])
+    advance = validate_workflow_source_stage(advance_path)
+    roles = {item.get("role"): item.get("path") for item in advance.get("inputs", []) if isinstance(item, dict)}
+    bound_candidate = roles.get("candidate_stage_manifest")
+    if not isinstance(bound_candidate, str) or resolve_local_path(bound_candidate, require_exists=True) != candidate_path:
+        raise WorkflowError("candidate_stage_mismatch", "Pending-review candidate must be the candidate bound by the current source advance stage.")
+    candidate, outputs, candidate_stage = _validate_candidate(candidate_path, job["manifest"])
+    block_map = {block.get("block_id"): block for block in candidate.get("blocks", []) if isinstance(block, dict)}
+    if not block_ids or len(block_ids) != len(set(block_ids)) or not set(block_ids) <= block_map.keys():
+        raise WorkflowError("pending_scope_invalid", "Pending-review block IDs must explicitly identify unique blocks in the validated candidate.")
+    input_kind = candidate.get("input_kind")
+    execution_kind = candidate.get("producer", {}).get("execution_kind")
+    if input_kind not in {"synthetic", "user_provided"} or execution_kind not in {"actual_local", "controlled_test"}:
+        raise WorkflowError("source_evidence_unknown", "Candidate input and execution evidence must be explicit.")
+    if execution_kind == "controlled_test" and (input_kind != "synthetic" or not allow_controlled_test):
+        raise WorkflowError("controlled_test_forbidden", "Controlled pending-review candidates require synthetic input and explicit authorization.")
+    if input_kind == "synthetic" and not allow_controlled_test:
+        raise WorkflowError("controlled_test_forbidden", "Synthetic pending-review candidates require explicit allow_controlled_test authorization.")
+    dependencies = {"source_advance_manifest": hash_file(advance_path), "candidate_stage_manifest": hash_file(candidate_path)}
+    dependencies.update({f"candidate:{name}": hash_file(path) for name, path in outputs.items()})
+    return {"job": job, "draft": draft, "candidate": candidate, "candidate_manifest": candidate_stage,
+            "blocks": [block_map[block_id] for block_id in block_ids], "input_kind": input_kind,
+            "execution_kind": execution_kind, "test_only": bool(input_kind == "synthetic" or execution_kind == "controlled_test"),
+            "dependency_hashes": dict(sorted(dependencies.items())), "advance_manifest_path": advance_path,
+            "candidate_manifest_path": candidate_path, "source_mode": "pending_review"}
+
+
 def validate_workflow_source_stage(manifest_path: Path) -> dict[str, Any]:
     """Validate a source advance stage without exposing its private recomputation helper."""
     from source_contract import validate_stage
