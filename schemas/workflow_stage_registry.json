@@ -3,6 +3,7 @@
   "workflow_stages": {
     "semantic_export": ["task.json", "task.md", "task-status.json"],
     "semantic_import": ["result.json", "import-report.json", "semantic-report.json", "cards.json", "preview.md"],
+    "sampling": ["sampling-plan.json", "review-material.md"],
     "task_export": ["task.json", "task.md", "task-status.json"],
     "task_import": ["result.json", "import-report.json", "translation-draft.json"],
     "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],

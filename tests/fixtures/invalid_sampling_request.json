@@ -1,0 +1,1 @@
+{"schema_version":"1.0","manifest_path":"job.json","stage_id":"bad-override","stage_kind":"source","seed":"s","candidate_stage_manifest_path":"candidate.json","source_review_stage_manifest_path":"review.json","allow_controlled_test":true,"risk_overrides":[{"pdf_page":1,"risk_tier":"ordinary","reason":"unknown field must be rejected"}]}
