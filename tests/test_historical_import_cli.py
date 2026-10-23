@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -73,6 +74,30 @@ class HistoricalImportCliTests(unittest.TestCase):
             batch_path, mapping_path = root / "batch.json", root / "mapping.json"
             batch_path.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
             mapping_path.write_text(json.dumps(mapping, ensure_ascii=False), encoding="utf-8")
+            duplicate_batch = copy.deepcopy(batch)
+            duplicate_batch["machine_check"] = {"status": "passed", "evidence": [{"path": str(evidence), "sha256": evidence_hash}]}
+            duplicate_batch["professional_review"] = {"status": "not_signed", "evidence": []}
+            duplicate_batch["open_facts"] = [
+                {"fact_id": "OPEN-DUP", "text": "First distinct open fact.", "evidence": {"path": str(evidence), "sha256": evidence_hash}},
+                {"fact_id": "OPEN-DUP", "text": "Second distinct open fact.", "evidence": {"path": str(evidence), "sha256": evidence_hash}},
+            ]
+            duplicate_mapping = {"schema_version": "1.0", "batch_id": "batch-05-08", "open_fact_mappings": [
+                {"fact_id": "OPEN-DUP", "disposition": "resolved_by_follow_up", "follow_up_evidence": [
+                    {"path": str(evidence), "sha256": evidence_hash}]},
+            ]}
+            duplicate_batch_path, duplicate_mapping_path = root / "duplicate-batch.json", root / "duplicate-mapping.json"
+            duplicate_batch_path.write_text(json.dumps(duplicate_batch, ensure_ascii=False), encoding="utf-8")
+            duplicate_mapping_path.write_text(json.dumps(duplicate_mapping, ensure_ascii=False), encoding="utf-8")
+            duplicate_request = {"schema_version": "1.0", "manifest_path": str(manifest_path), "stage_id": "history-duplicate",
+                "batch_path": str(duplicate_batch_path), "mapping_path": str(duplicate_mapping_path), "source_sha256": source_hash,
+                "input_kind": "synthetic", "evidence_kind": "test_only", "allow_controlled_test": True}
+            duplicate_request_path = root / "duplicate-request.json"
+            duplicate_request_path.write_text(json.dumps(duplicate_request, ensure_ascii=False), encoding="utf-8")
+            _, duplicate_result = self.invoke(duplicate_request_path, 3)
+            self.assertEqual(duplicate_result["status"], "rejected")
+            self.assertEqual(duplicate_result["code"], "duplicate_fact_id")
+            self.assertFalse((manifest_path.parent / "workflow-stages" / "history-duplicate").exists())
+
             request = {"schema_version": "1.0", "manifest_path": str(manifest_path), "stage_id": "history-001",
                 "batch_path": str(batch_path), "mapping_path": str(mapping_path), "source_sha256": source_hash,
                 "input_kind": "synthetic", "evidence_kind": "test_only", "allow_controlled_test": True}

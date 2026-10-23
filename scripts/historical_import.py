@@ -72,6 +72,12 @@ def _run(request_path: Path) -> int:
     mapping_path = resolve_local_path(request["mapping_path"], require_exists=True)
     batch = load_workflow_request(batch_path, "historical_batch")
     mapping = load_workflow_request(mapping_path, "historical_mapping")
+    fact_ids = [fact["fact_id"] for fact in batch["open_facts"]]
+    if len(fact_ids) != len(set(fact_ids)):
+        raise WorkflowError(
+            "duplicate_fact_id",
+            "Historical open facts must have unique fact_id values before mappings can be applied.",
+        )
     if (request["source_sha256"] != registered.get("source_sha256")
             or batch.get("source_sha256") != registered.get("source_sha256")
             or batch["source_evidence"].get("sha256") != registered.get("source_sha256")):
