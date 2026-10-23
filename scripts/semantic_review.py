@@ -89,7 +89,7 @@ def _build_import_outputs(task:dict[str,Any],result:dict[str,Any],attempt_id:str
         card["evidence_refs"]=list({_sha(canonical_json(ref)):ref for ref in card["evidence_refs"]}.values())
         card["entry_refs"]=list({(x["task_id"],x["block_id"]):x for x in card["entry_refs"]}.values())
     test_only=bool(task["test_only"] or producer["execution_kind"]=="controlled_test"); evidence_kind="test_only" if producer["execution_kind"]=="controlled_test" else "actual"
-    semantic={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],"standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],"task_id":task["task_id"],"attempt_id":attempt_id,"status":"complete" if all(x["status"]=="checked" for x in checked) else "partial","blocks":checked,"findings":findings,"execution_evidence_status":"record_bound_not_authenticated" if evidence_bound else "not_observed","evidence_kind":evidence_kind if evidence_bound else "test_only","execution_kind":producer["execution_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
+    semantic={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],"standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],"input_kind":task["input_kind"],"task_id":task["task_id"],"attempt_id":attempt_id,"status":"complete" if all(x["status"]=="checked" for x in checked) else "partial","blocks":checked,"findings":findings,"execution_evidence_status":"record_bound_not_authenticated" if evidence_bound else "not_observed","evidence_kind":evidence_kind if evidence_bound else "test_only","execution_kind":producer["execution_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
     carddoc={"schema_version":"1.0","job_id":task["job_id"],"task_id":task["task_id"],"cards":cards,"unresolved_block_ids":[x["block_id"] for x in checked if x["status"]=="unresolved"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
     preview="# Semantic review\n\n> Model findings are review leads, not professional approval.\n\n"+"\n".join(f"- {card['category']} — {card['block_id']}: {card['rationale']} (source {card['source_span']['start']}:{card['source_span']['end']}; translation {card['translation_span']['start']}:{card['translation_span']['end']})" for card in cards)+("\n" if cards else "- No findings reported.\n")+"\nUnresolved: "+(", ".join(carddoc["unresolved_block_ids"]) or "none")+"\n"
     imported={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":attempt_id,"status":semantic["status"],"execution_evidence_status":semantic["execution_evidence_status"],"evidence_kind":semantic["evidence_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
@@ -122,6 +122,28 @@ def _import(path:Path)->int:
     if producer["model"]!=task["expected_producer"]["model"] or producer["effort"]!=task["expected_producer"]["effort"]: raise WorkflowError("producer_mismatch","Result producer differs from the requested reviewer.")
     evidence_bound=validate_task_execution(task,result,taskstage)
     out=_build_import_outputs(task,result,req["attempt_id"],evidence_bound=evidence_bound)
+    # A committed evidence-free partial report is retained but does not consume the task's first valid attempt.
+    for prior_result_path in (job["job_dir"] / "workflow-stages").glob("*/result.json"):
+        try:
+            prior_doc=load_json(prior_result_path)
+        except (OSError,ValueError,KeyError,TypeError):
+            continue
+        if prior_doc.get("task_id")!=task["task_id"]:
+            continue
+        prior_manifest=prior_result_path.parent / "stage-manifest.json"
+        if not prior_manifest.is_file():
+            continue
+        try:
+            prior_stage=validate_workflow_stage(prior_manifest,expected_stage_type="semantic_import",allow_controlled_test=req["allow_controlled_test"])
+            prior_typed=load_semantic_stage(prior_manifest,allow_controlled_test=req["allow_controlled_test"])
+        except (WorkflowError,ContractError) as error:
+            raise WorkflowError("attempt_record_invalid",f"Prior semantic import failed revalidation: {getattr(error,'code',type(error).__name__)}.") from error
+        if prior_typed["report"]["execution_evidence_status"]!="record_bound_not_authenticated":
+            continue
+        if prior_doc.get("attempt_id")==req["attempt_id"] and prior_stage["output_paths"]["result.json"].read_bytes()==out["result.json"]:
+            prior_prefix=prior_manifest.parent.name
+            return _response("complete","idempotent",[f"{prior_prefix}/{name}" for name in [*out,"stage-manifest.json"]])
+        raise WorkflowError("attempt_conflict","This semantic task already has a valid import; export a new task for another attempt.")
     inputs=[{"role":"task_stage_manifest","path":str(Path(req["task_stage_manifest_path"]).resolve()),"sha256":hash_file(Path(req["task_stage_manifest_path"]))},{"role":"articles_stage_manifest","path":str(Path(task["articles_stage_manifest_path"]).resolve()),"sha256":hash_file(Path(task["articles_stage_manifest_path"]))},{"role":"result","path":str(resolve_local_path(req["result_path"],require_exists=True)),"sha256":hash_file(resolve_local_path(req["result_path"],require_exists=True))}]
     outputs=[{"path":n,"sha256":_sha(b)} for n,b in sorted(out.items())]
     record=build_workflow_stage_record(job=job,stage_id=req["stage_id"],stage_type="semantic_import",request=req,inputs=inputs,outputs=outputs)
@@ -154,7 +176,7 @@ def load_semantic_stage(stage_manifest_path:Path,*,allow_controlled_test:bool=Fa
     expected=_build_import_outputs(task,result,saved["attempt_id"],evidence_bound=evidence_bound)
     if set(expected)!=set(stage["output_paths"]) or any(stage["output_paths"][name].read_bytes()!=contents for name,contents in expected.items()): raise WorkflowError("semantic_report_mismatch","Saved report, cards, preview, or import metadata differ from current recomputation.")
     report=load_json(stage["output_paths"]["semantic-report.json"]); carddoc=load_json(stage["output_paths"]["cards.json"])
-    return {"report":report,"cards":carddoc["cards"],"unresolved_block_ids":carddoc["unresolved_block_ids"],"test_only":report["test_only"],"execution_kind":report["execution_kind"],"evidence_kind":report["evidence_kind"],"output_paths":stage["output_paths"]}
+    return {"report":report,"cards":carddoc["cards"],"unresolved_block_ids":carddoc["unresolved_block_ids"],"test_only":report["test_only"],"input_kind":report["input_kind"],"execution_kind":report["execution_kind"],"evidence_kind":report["evidence_kind"],"stage":stage,"output_paths":stage["output_paths"]}
 def main(argv:list[str]|None=None)->int:
     configure_utf8_output(); p=argparse.ArgumentParser(description="Export and import independent semantic review tasks."); s=p.add_subparsers(dest="command",required=True)
     for name in ("export","import"):
@@ -164,7 +186,7 @@ def main(argv:list[str]|None=None)->int:
         path=resolve_local_path(str(a.request if a.request.is_absolute() else Path.cwd()/a.request),require_exists=True)
         return _export(path) if a.command=="export" else _import(path)
     except WorkflowError as e:
-        return _response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","articles_recomputation_mismatch"} else "blocked" if e.code in {"controlled_test_forbidden","control_chain_invalid","control_chain_unsupported","source_evidence_unknown","waiting_model"} else "rejected",e.code,message=str(e))
+        return _response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","articles_recomputation_mismatch","attempt_conflict","attempt_record_invalid"} else "blocked" if e.code in {"controlled_test_forbidden","control_chain_invalid","control_chain_unsupported","source_evidence_unknown","waiting_model"} else "rejected",e.code,message=str(e))
     except ContractError as e: return _response("rejected",e.code,message=str(e))
     except (OSError,ValueError,KeyError,TypeError): return _response("rejected","filesystem_or_manifest_error")
 if __name__=="__main__": raise SystemExit(main())
