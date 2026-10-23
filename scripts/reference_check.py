@@ -209,11 +209,12 @@ def load_reference_stage(stage_manifest_path: Path, *, allow_controlled_test: bo
     roles={item["role"]:item["path"] for item in stage["manifest"]["inputs"]}
     job=validate_workflow_job(Path(stage_manifest_path).resolve(strict=True).parent.parent.parent/"manifest.json")
     saved_report=load_json(stage["output_paths"]["reference-report.json"])
-    if saved_report.get("allow_controlled_test") is not allow_controlled_test:
-        raise WorkflowError("controlled_test_policy_mismatch","Reference stage test-only policy differs from the consumer request.")
+    stage_allow_controlled_test=saved_report.get("allow_controlled_test")
+    if type(stage_allow_controlled_test) is not bool:
+        raise WorkflowError("reference_report_evidence_invalid","Committed reference report is missing its original controlled-test policy.")
     req={"schema_version":"1.0","manifest_path":str(job["manifest_path"]),"stage_id":stage["manifest"]["stage_id"],
         "source_review_stage_manifest_path":roles["source_review_stage_manifest"],"requirements_stage_manifest_path":roles["requirements_stage_manifest"],
-        "reference_catalog_path":roles["reference_catalog"],"allow_controlled_test":allow_controlled_test}
+        "reference_catalog_path":roles["reference_catalog"],"allow_controlled_test":stage_allow_controlled_test}
     if "historical_reference_list" in roles: req["historical_reference_list_path"]=roles["historical_reference_list"]
     if _sha(canonical_json(req)) != stage["manifest"]["request_sha256"]:
         raise WorkflowError("reference_request_mismatch","Reference stage request no longer matches its committed identity.")
@@ -223,6 +224,8 @@ def load_reference_stage(stage_manifest_path: Path, *, allow_controlled_test: bo
     outputs=stage["output_paths"]
     if outputs["reference-report.json"].read_bytes()!=canonical_json(report) or outputs["cards.json"].read_bytes()!=canonical_json(cards):
         raise WorkflowError("reference_recomputation_mismatch","Committed reference outputs differ from recomputed typed upstream evidence.")
+    if report["test_only"] and not allow_controlled_test:
+        raise WorkflowError("test_only_evidence_forbidden","Synthetic or controlled reference evidence requires explicit consumer authorization.")
     package_ids=sorted({package for ref in report["references"] for package in ref.get("affected_package_ids", [])})
     return {"stage":stage,"reference_report":report,"cards":cards,"open_cards":cards["cards"],"affected_package_ids":package_ids,
         "input_kind":report["input_kind"],"execution_kind":report["execution_kind"],"test_only":report["test_only"],"evidence_kind":report["evidence_kind"]}

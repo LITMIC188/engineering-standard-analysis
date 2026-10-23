@@ -73,7 +73,9 @@ class ReferenceCheckCliTests(unittest.TestCase):
             missing_entry=next(card for card in cards["cards"] if card["reason"]=="reference_catalog_entry_missing")
             self.assertEqual(missing_entry["reference_id"],inventory_id); self.assertEqual(missing_entry["affected_requirement_ids"],[row["requirement_id"]]); self.assertTrue(missing_entry["related_source_review_card_ids"])
             self.assertEqual((cards["cards"][0]["input_kind"],cards["cards"][0]["execution_kind"],cards["cards"][0]["test_only"],cards["cards"][0]["evidence_kind"]),("synthetic","controlled_test",True,"test_only"))
-            sys.path.insert(0,str(ROOT/"scripts")); from reference_check import load_reference_stage
+            sys.path.insert(0,str(ROOT/"scripts")); from reference_check import load_reference_stage; from workflow_contract import WorkflowError
+            with self.assertRaises(WorkflowError) as denied: load_reference_stage(stage/"stage-manifest.json")
+            self.assertEqual(denied.exception.code,"test_only_evidence_forbidden")
             loaded=load_reference_stage(stage/"stage-manifest.json",allow_controlled_test=True); self.assertEqual({card["reason"] for card in loaded["open_cards"]},{"edition_unknown","reference_catalog_entry_missing"}); self.assertEqual(loaded["affected_package_ids"],["topic-reference"])
             self.assertEqual(json.loads(self.invoke(["check","--request",str(request_path)],0).stdout)["code"],"idempotent")
 
