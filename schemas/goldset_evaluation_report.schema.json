@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "status", "execution_evidence", "test_only", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "evidence_kind", "per_category", "TP", "FN", "FP", "denominator", "evaluable_sample_count", "negative_sample_count", "uncertain_count", "missed_finding_ids"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "status": {"enum": ["scored", "insufficient_evidence"]}, "execution_evidence": {"enum": ["bound", "missing"]},
+    "test_only": {"type": "boolean"}, "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "model_execution_kind": {"enum": ["codex_task", "controlled_test"]}, "evidence_kind": {"enum": ["actual", "test_only"]},
+    "per_category": {"type": "object", "required": ["number", "unit", "negation", "condition", "safety"], "additionalProperties": false,
+      "properties": {"number": {"$ref": "#/$defs/counts"}, "unit": {"$ref": "#/$defs/counts"}, "negation": {"$ref": "#/$defs/counts"}, "condition": {"$ref": "#/$defs/counts"}, "safety": {"$ref": "#/$defs/counts"}}},
+    "TP": {"type": "integer", "minimum": 0}, "FN": {"type": "integer", "minimum": 0}, "FP": {"type": "integer", "minimum": 0}, "denominator": {"type": "integer", "minimum": 0},
+    "evaluable_sample_count": {"type": "integer", "minimum": 0}, "negative_sample_count": {"type": "integer", "minimum": 0},
+    "uncertain_count": {"type": "integer", "minimum": 0}, "missed_finding_ids": {"type": "array", "items": {"type": "string"}}
+  },
+  "$defs": {"counts": {"type": "object", "additionalProperties": false,
+    "required": ["TP", "FN", "FP", "denominator", "positive_sample_count", "evaluable_sample_count", "negative_sample_count", "uncertain_count", "missed_finding_ids", "recall_status"],
+    "properties": {"TP": {"type": "integer", "minimum": 0}, "FN": {"type": "integer", "minimum": 0}, "FP": {"type": "integer", "minimum": 0}, "denominator": {"type": "integer", "minimum": 0},
+      "positive_sample_count": {"type": "integer", "minimum": 0}, "evaluable_sample_count": {"type": "integer", "minimum": 0}, "negative_sample_count": {"type": "integer", "minimum": 0}, "uncertain_count": {"type": "integer", "minimum": 0},
+      "missed_finding_ids": {"type": "array", "items": {"type": "string"}}, "recall_status": {"enum": ["evaluable", "insufficient_evidence"]}}}}
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "task_id", "task_kind", "prompt_version", "job_id", "input_identity", "source_sha256", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "evidence_kind", "producer", "expected_producer", "allow_controlled_test", "request_sha256", "input_sha256", "samples_sha256", "test_only", "samples"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "task_id": {"type": "string", "minLength": 1}, "task_kind": {"const": "semantic_review"},
+    "prompt_version": {"const": "goldset-1.0"}, "job_id": {"type": "string"}, "input_identity": {"type": "string"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "model_execution_kind": {"enum": ["codex_task", "controlled_test"]}, "evidence_kind": {"enum": ["actual", "test_only"]},
+    "producer": {"$ref": "#/$defs/producer"}, "expected_producer": {"type": "object", "additionalProperties": false,
+      "required": ["model", "effort", "role"], "properties": {"model": {"type": "string"}, "effort": {"type": "string"}, "role": {"type": "string"}}},
+    "allow_controlled_test": {"type": "boolean"}, "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "samples_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "test_only": {"type": "boolean"}, "samples": {"type": "array", "items": {"type": "object"}}
+  },
+  "$defs": {"producer": {"type": "object", "required": ["execution_kind", "model", "effort", "task_ref"], "properties": {
+    "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "model": {"type": "string"}, "effort": {"type": "string"}, "task_ref": {"type": "string"}}}}
+}

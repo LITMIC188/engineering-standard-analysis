@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "human_confirmed", "test_only", "samples_sha256", "answers_sha256", "sample_count", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "evidence_kind", "producer", "source_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "human_confirmed": {"type": "boolean"}, "test_only": {"type": "boolean"},
+    "samples_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "answers_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "sample_count": {"type": "integer", "minimum": 1}, "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "model_execution_kind": {"enum": ["codex_task", "controlled_test"]}, "evidence_kind": {"enum": ["actual", "test_only"]},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "producer": {"type": "object", "required": ["execution_kind", "model", "effort", "task_ref"], "properties": {
+      "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "model": {"type": "string"}, "effort": {"type": "string"}, "task_ref": {"type": "string"}}}
+  }
+}

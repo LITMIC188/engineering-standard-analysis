@@ -1,0 +1,390 @@
+"""Create annotation sets, freeze user answers and score blind model results."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from job_contract import ContractError, canonical_json, hash_file, load_json, resolve_local_path
+from json_io import configure_utf8_output
+from requirements_draft import load_requirements_stage
+from semantic_review import load_semantic_stage
+from workflow_contract import (WorkflowError, build_workflow_stage_record, commit_workflow_stage,
+    load_workflow_request, resolve_workflow_stage_directory, validate_workflow_document,
+    validate_workflow_job, validate_workflow_stage)
+from workflow_task import validate_task_execution
+
+EXIT = {"complete": 0, "blocked": 2, "rejected": 3, "conflict": 4}
+CATEGORIES = ("number", "unit", "negation", "condition", "safety")
+_UNIT_PATTERN = re.compile(r"(?<!\w)(?:mm|cm|km|kg|mg|MPa|kPa|Pa|bar|°C|Hz|kHz|V|A|W|%|s|min|h)(?!\w)", re.I)
+_NUMBER_PATTERN = re.compile(r"(?<!\w)[+-]?\d+(?:[.,]\d+)?(?:\s*[–—-]\s*\d+(?:[.,]\d+)?)?(?!\w)")
+_NEGATION_PATTERN = re.compile(r"\b(?:not|no|never|without|neither|nor)\b|不得|不应|不可以|禁止|未|无")
+_CONDITION_PATTERN = re.compile(r"\b(?:if|unless|when|except|only if|provided that)\b|如果|除非|当(?:……)?时|条件|仅当")
+
+
+def _sha(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _response(status: str, code: str, files: list[str] | None = None) -> int:
+    print(json.dumps({"status": status, "code": code, "output_files": files or [],
+        "next_steps": [] if status == "complete" else ["Inspect the source evidence and retry with a new stage_id."]},
+        ensure_ascii=False, sort_keys=True))
+    return EXIT[status]
+
+
+def _span(text: Any) -> bool:
+    return isinstance(text, dict) and set(text) == {"start", "end", "quote"} and \
+        isinstance(text["start"], int) and not isinstance(text["start"], bool) and \
+        isinstance(text["end"], int) and not isinstance(text["end"], bool) and \
+        isinstance(text["quote"], str) and 0 <= text["start"] < text["end"]
+
+
+def source_candidate_spans(source_text: str) -> list[dict[str, Any]]:
+    """Find review leads in exact source text; these are candidates, not truth labels."""
+    candidates: dict[tuple[str, int, int], dict[str, Any]] = {}
+    patterns = (("number", _NUMBER_PATTERN), ("unit", _UNIT_PATTERN),
+        ("negation", _NEGATION_PATTERN), ("condition", _CONDITION_PATTERN))
+    for category, pattern in patterns:
+        for match in pattern.finditer(source_text):
+            span = {"start": match.start(), "end": match.end(), "quote": match.group(0)}
+            candidates[(category, match.start(), match.end())] = {"category": category, "span": span}
+    return sorted(candidates.values(), key=lambda item: (item["span"]["start"], item["category"], item["span"]["end"]))
+
+
+def _categories(card: dict[str, Any], safety_blocks: set[str]) -> list[str]:
+    source = card["source_span"]["quote"]
+    values: list[str] = []
+    if re.search(r"\d", source):
+        values.append("number")
+    if re.search(r"\b(?:mm|cm|m|km|kg|g|mg|mpa|kpa|pa|bar|°c|hz|khz|v|a|w|%|s|min|h)\b", source, re.I):
+        values.append("unit")
+    if card.get("category") == "negation":
+        values.append("negation")
+    if card.get("category") == "condition":
+        values.append("condition")
+    if card["block_id"] in safety_blocks:
+        values.append("safety")
+    return list(dict.fromkeys(values))
+
+
+def _build_samples(job: dict[str, Any], req_stage: dict[str, Any], sem_stage: dict[str, Any]) -> dict[str, Any]:
+    requirements = req_stage["requirements"]
+    cards = sem_stage["cards"]
+    safety_requirements = {row.get("requirement_id") for row in req_stage["risk_queue"].get("items", [])
+        if row.get("risk_tier") == "safety_critical"}
+    safety_blocks = {row.get("block_id") for row in requirements.get("requirements", [])
+        if row.get("requirement_id") in safety_requirements}
+    identities = ("job_id", "input_identity", "standard_id", "edition", "source_sha256")
+    if any(requirements.get(key) != job["manifest"].get(key) or sem_stage["report"].get(key) != job["manifest"].get(key) for key in identities):
+        raise WorkflowError("goldset_identity_mismatch", "Requirements and semantic stages must belong to this exact registered source.")
+    if req_stage["stage"]["manifest"]["job_id"] != sem_stage["report"]["job_id"]:
+        raise WorkflowError("goldset_identity_mismatch", "Goldset inputs must belong to the same registered job.")
+    semantic_roles = {item["role"]: item["path"] for item in sem_stage["stage"]["manifest"]["inputs"]}
+    task_stage = validate_workflow_stage(Path(semantic_roles["task_stage_manifest"]), expected_stage_type="semantic_export", allow_controlled_test=True)
+    semantic_task = load_workflow_request(task_stage["output_paths"]["task.json"], "semantic_review_task")
+    requirement_roles = {item["role"]: item["path"] for item in req_stage["stage"]["manifest"]["inputs"]}
+    requirement_task_stage = validate_workflow_stage(Path(requirement_roles["task_stage_manifest"]), expected_stage_type="requirements_export", allow_controlled_test=True)
+    requirement_task = load_workflow_request(requirement_task_stage["output_paths"]["task.json"], "requirements_draft_task")
+    if (semantic_task["input_kind"] != requirement_task["input_kind"] or
+            semantic_task["test_only"] != requirement_task["test_only"] or
+            semantic_task["execution_kind"] != requirement_task["execution_kind"] or
+            req_stage["input_kind"] != requirement_task["input_kind"]):
+        raise WorkflowError("goldset_lineage_mismatch", "Typed upstream inputs disagree on source kind or test-only status.")
+    task_blocks = {block["block_id"]: block for block in semantic_task["blocks"]}
+    semantic_result = load_json(sem_stage["output_paths"]["result.json"])["result"]
+    chosen: dict[str, dict[str, Any]] = {}
+    for block_id, block in task_blocks.items():
+        if block.get("translation") is None:
+            continue
+        candidates = source_candidate_spans(block["original_text"])
+        if block_id in safety_blocks:
+            safety_rows = [row for row in requirements.get("requirements", []) if row.get("block_id") == block_id and
+                row.get("requirement_id") in safety_requirements]
+            known = {(item["span"]["start"], item["span"]["end"], item["span"]["quote"]) for item in candidates}
+            for row in safety_rows:
+                for source_span in row.get("source_spans", []):
+                    key = (source_span["start"], source_span["end"], source_span["quote"])
+                    if key not in known:
+                        candidates.append({"category": "safety", "span": {"start": key[0], "end": key[1], "quote": key[2]}})
+                        known.add(key)
+        for candidate in candidates:
+            category, source_span = candidate["category"], candidate["span"]
+            translation_text = block["translation"]
+            body = {"block_id": block_id, "category": category, "source_span": source_span,
+                "translation_span": {"start": 0, "end": len(translation_text), "quote": translation_text},
+                "source_text": block["original_text"], "translation_text": translation_text,
+                "source_content_sha256": _sha(block["original_text"].encode()),
+                "translation_content_sha256": _sha(translation_text.encode()), "uncertain": False}
+            sample_id = "GS-" + _sha(canonical_json(body))[:24]
+            chosen[sample_id] = {"sample_id": sample_id, **body}
+    source_execution = semantic_task["execution_kind"]
+    model_execution = sem_stage["execution_kind"]
+    aggregate_execution = "controlled_test" if "controlled_test" in {source_execution, model_execution} else "codex_task"
+    evidence_kind = "test_only" if req_stage["evidence_kind"] == "test_only" or sem_stage["evidence_kind"] == "test_only" else "actual"
+    samples = {"schema_version": "1.0", "job_id": job["manifest"]["job_id"],
+        "input_identity": job["manifest"]["input_identity"], "standard_id": job["manifest"]["standard_id"],
+        "edition": job["manifest"]["edition"], "source_sha256": job["manifest"]["source_sha256"],
+        "input_kind": semantic_task["input_kind"], "execution_kind": aggregate_execution,
+        "source_execution_kind": source_execution, "model_execution_kind": model_execution,
+        "evidence_kind": evidence_kind, "producer": semantic_result["producer"],
+        "test_only": bool(req_stage["test_only"] or sem_stage["test_only"]), "samples": list(chosen.values())}
+    if not samples["samples"]:
+        raise WorkflowError("goldset_samples_empty", "No source-bound semantic spans qualify for annotation.")
+    return samples
+
+
+def _frozen_documents(samples: dict[str, Any], annotations: dict[str, Any], test_only: bool,
+                      task_id: str, expected_producer: dict[str, Any], allow_controlled_test: bool) -> dict[str, dict[str, Any]]:
+    signature = _sha(canonical_json(samples))
+    if samples["test_only"] and not test_only:
+        raise WorkflowError("test_only_upgrade_forbidden", "Synthetic or test-only sample lineage cannot be frozen as actual H1.")
+    if annotations["samples_sha256"] != signature or annotations["test_only"] != test_only:
+        raise WorkflowError("annotation_input_mismatch", "Annotations must match the exported samples and evidence mode.")
+    valid_ids = {item["sample_id"] for item in samples["samples"]}
+    answer_ids = [item["sample_id"] for item in annotations["answers"]]
+    if len(answer_ids) != len(set(answer_ids)) or set(answer_ids) != valid_ids:
+        raise WorkflowError("annotation_coverage_invalid", "Each exported sample must have exactly one annotation.")
+    if not test_only and not annotations["human_confirmed"]:
+        raise WorkflowError("human_confirmation_missing", "A non-test goldset requires explicit user confirmation.")
+    sample_by_id = {item["sample_id"]: item for item in samples["samples"]}
+    for answer in annotations["answers"]:
+        sample = sample_by_id[answer["sample_id"]]
+        if answer["uncertain"] and answer["expected_findings"]:
+            raise WorkflowError("uncertain_annotation_invalid", "Uncertain samples cannot carry definite expected findings.")
+        for finding in answer["expected_findings"]:
+            if (finding["category"] != sample["category"] or
+                    not _span(finding["source_span"]) or not _span(finding["translation_span"]) or
+                    finding["source_span"]["end"] > len(sample["source_text"]) or
+                    sample["source_text"][finding["source_span"]["start"]:finding["source_span"]["end"]] != finding["source_span"]["quote"] or
+                    finding["translation_span"]["end"] > len(sample["translation_text"]) or
+                    sample["translation_text"][finding["translation_span"]["start"]:finding["translation_span"]["end"]] != finding["translation_span"]["quote"]):
+                raise WorkflowError("annotation_span_mismatch", "Expected findings must use exact spans within the annotated source and translation text.")
+    answer_doc = {"schema_version": "1.0", "samples_sha256": signature,
+        "human_confirmed": bool(annotations["human_confirmed"] and not test_only),
+        "evidence_kind": "test_only" if test_only else "actual", "test_only": test_only,
+        "answers": annotations["answers"]}
+    if not test_only:
+        answer_doc["confirmation"] = annotations["confirmation"]
+    blind = {"schema_version": "1.0", "task_id": task_id, "task_kind": "semantic_review", "prompt_version": "goldset-1.0",
+        "job_id": samples["job_id"], "input_identity": samples["input_identity"],
+        "source_sha256": samples["source_sha256"], "input_kind": samples["input_kind"],
+        "execution_kind": samples["execution_kind"], "source_execution_kind": samples["source_execution_kind"],
+        "model_execution_kind": samples["model_execution_kind"], "evidence_kind": samples["evidence_kind"],
+        "producer": samples["producer"], "expected_producer": expected_producer, "allow_controlled_test": allow_controlled_test,
+        "request_sha256": "", "input_sha256": "", "samples_sha256": signature, "test_only": bool(samples["test_only"] or test_only),
+        "samples": [{k: v for k, v in item.items() if k != "uncertain"} for item in samples["samples"]]}
+    scope = {key: blind[key] for key in ("job_id", "input_identity", "source_sha256", "samples")}
+    blind["input_sha256"] = _sha(canonical_json(scope))
+    blind["request_sha256"] = _sha(canonical_json({key: value for key, value in blind.items() if key != "request_sha256"}))
+    if "expected_findings" in json.dumps(blind, ensure_ascii=False):
+        raise WorkflowError("blind_input_leak", "Blind input cannot contain annotation answer fields.")
+    manifest = {"schema_version": "1.0", "human_confirmed": answer_doc["human_confirmed"],
+        "test_only": answer_doc["test_only"], "samples_sha256": signature,
+        "answers_sha256": _sha(canonical_json(answer_doc)), "sample_count": len(samples["samples"]),
+        "input_kind": samples["input_kind"], "execution_kind": samples["execution_kind"],
+        "source_execution_kind": samples["source_execution_kind"], "model_execution_kind": samples["model_execution_kind"],
+        "evidence_kind": answer_doc["evidence_kind"], "producer": samples["producer"],
+        "source_sha256": samples["source_sha256"]}
+    return {"answers.json": answer_doc, "blind-input.json": blind, "goldset-manifest.json": manifest}
+
+
+def score_goldset_results(samples: list[dict[str, Any]], answers: list[dict[str, Any]],
+                          predictions: list[dict[str, Any]], *, execution_evidence: bool) -> dict[str, Any]:
+    """Score exact sample/category/span matches while excluding uncertain samples completely."""
+    sample_rows = {row["sample_id"]: row for row in samples}
+    answer_rows = {row["sample_id"]: row for row in answers}
+    result_ids = [row["sample_id"] for row in predictions]
+    if len(result_ids) != len(set(result_ids)) or not set(result_ids) <= set(sample_rows):
+        raise WorkflowError("evaluation_samples_invalid", "Result samples must be unique and belong to the blind task.")
+    if set(answer_rows) != set(sample_rows) or len(answer_rows) != len(answers):
+        raise WorkflowError("evaluation_answers_invalid", "Frozen answers must contain exactly one row per blind sample.")
+    result_rows = {row["sample_id"]: row.get("findings", []) for row in predictions}
+    per_category: dict[str, dict[str, Any]] = {category: {"TP": 0, "FN": 0, "FP": 0, "denominator": 0,
+        "positive_sample_count": 0, "evaluable_sample_count": 0, "negative_sample_count": 0,
+        "uncertain_count": 0, "missed_finding_ids": [], "recall_status": "insufficient_evidence"}
+        for category in CATEGORIES}
+    if execution_evidence:
+        for sample_id, sample in sample_rows.items():
+            answer = answer_rows[sample_id]
+            category = sample["category"]
+            bucket = per_category[category]
+            if answer["uncertain"]:
+                bucket["uncertain_count"] += 1
+                continue
+            bucket["evaluable_sample_count"] += 1
+            expected = answer["expected_findings"]
+            predicted_raw = result_rows.get(sample_id, [])
+            predicted = {(item["category"], canonical_json(item["source_span"]), canonical_json(item["translation_span"])) for item in predicted_raw}
+            expected_set = {(item["category"], canonical_json(item["source_span"]), canonical_json(item["translation_span"])) for item in expected}
+            bucket["positive_sample_count"] += int(bool(expected_set))
+            bucket["negative_sample_count"] += int(not expected_set)
+            bucket["denominator"] += len(expected_set)
+            for finding in expected_set:
+                if finding in predicted:
+                    bucket["TP"] += 1
+                else:
+                    bucket["FN"] += 1
+                    bucket["missed_finding_ids"].append("MISS-" + _sha(canonical_json({"sample_id": sample_id, "finding": finding}))[:20])
+            for finding in predicted - expected_set:
+                if finding[0] in per_category:
+                    per_category[finding[0]]["FP"] += 1
+        for bucket in per_category.values():
+            if bucket["denominator"]:
+                bucket["recall_status"] = "evaluable"
+    sufficient = execution_evidence and any(item["evaluable_sample_count"] for item in per_category.values())
+    return {"status": "scored" if sufficient else "insufficient_evidence", "per_category": per_category,
+        "TP": sum(x["TP"] for x in per_category.values()), "FN": sum(x["FN"] for x in per_category.values()),
+        "FP": sum(x["FP"] for x in per_category.values()), "denominator": sum(x["denominator"] for x in per_category.values()),
+        "evaluable_sample_count": sum(x["evaluable_sample_count"] for x in per_category.values()),
+        "negative_sample_count": sum(x["negative_sample_count"] for x in per_category.values()),
+        "uncertain_count": sum(x["uncertain_count"] for x in per_category.values()),
+        "missed_finding_ids": [missed for x in per_category.values() for missed in x["missed_finding_ids"]]}
+
+
+def _export(request_path: Path) -> int:
+    req = load_workflow_request(request_path, "goldset_export_request")
+    job = validate_workflow_job(Path(req["manifest_path"]))
+    req_stage = load_requirements_stage(Path(req["requirements_stage_manifest_path"]), allow_controlled_test=req["allow_controlled_test"])
+    sem_stage = load_semantic_stage(Path(req["semantic_stage_manifest_path"]), allow_controlled_test=req["allow_controlled_test"])
+    samples = _build_samples(job, req_stage, sem_stage)
+    task = {"schema_version": "1.0", "samples_sha256": _sha(canonical_json(samples)),
+        "samples": [{k: v for k, v in item.items() if k != "uncertain"} for item in samples["samples"]],
+        "categories": list(CATEGORIES), "instructions": "Review each exact source/translation span; record expected findings or mark uncertain."}
+    preview = "# Goldset annotation task\n\n" + "\n".join(
+        f"- {item['sample_id']} [{item['category']}] source={item['source_span']['quote']!r}; translation={item['translation_span']['quote']!r}"
+        for item in samples["samples"]) + "\n"
+    validate_workflow_document(samples, "goldset_samples")
+    validate_workflow_document(task, "goldset_annotation_task")
+    stage_id = req["stage_id"]
+    out = {"annotation-task.json": canonical_json(task), "samples.json": canonical_json(samples), "preview.md": preview.encode("utf-8")}
+    inputs = [{"role": "requirements_stage_manifest", "path": str(Path(req["requirements_stage_manifest_path"]).resolve()), "sha256": hash_file(Path(req["requirements_stage_manifest_path"]))},
+        {"role": "semantic_stage_manifest", "path": str(Path(req["semantic_stage_manifest_path"]).resolve()), "sha256": hash_file(Path(req["semantic_stage_manifest_path"]))}]
+    outputs = [{"path": name, "sha256": _sha(value)} for name, value in sorted(out.items())]
+    record = build_workflow_stage_record(job=job, stage_id=stage_id, stage_type="goldset_export", request=req, inputs=inputs, outputs=outputs)
+    made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, stage_id), record=record, output_bytes=out)
+    return _response("complete", "exported" if made else "idempotent", [*out, "stage-manifest.json"])
+
+
+def _freeze(request_path: Path) -> int:
+    req = load_workflow_request(request_path, "goldset_freeze_request")
+    job = validate_workflow_job(Path(req["manifest_path"]))
+    exp = validate_workflow_stage(Path(req["export_stage_manifest_path"]), expected_stage_type="goldset_export", allow_controlled_test=req["test_only"])
+    samples = load_workflow_request(exp["output_paths"]["samples.json"], "goldset_samples")
+    task = load_workflow_request(exp["output_paths"]["annotation-task.json"], "goldset_annotation_task")
+    if task["samples_sha256"] != _sha(canonical_json(samples)):
+        raise WorkflowError("samples_hash_mismatch", "Annotation task and sample set differ.")
+    if (samples["job_id"], samples["input_identity"], samples["source_sha256"]) != (job["manifest"]["job_id"], job["manifest"]["input_identity"], job["manifest"]["source_sha256"]):
+        raise WorkflowError("goldset_identity_mismatch", "Exported sample set is not bound to the requested job and source.")
+    export_roles = {item["role"]: item["path"] for item in exp["manifest"]["inputs"]}
+    current_req = load_requirements_stage(Path(export_roles["requirements_stage_manifest"]), allow_controlled_test=req["test_only"])
+    current_sem = load_semantic_stage(Path(export_roles["semantic_stage_manifest"]), allow_controlled_test=req["test_only"])
+    if _build_samples(job, current_req, current_sem) != samples:
+        raise WorkflowError("samples_recomputation_mismatch", "Exported samples differ from current typed requirement and semantic evidence.")
+    annotation_path = resolve_local_path(req["annotations_path"], require_exists=True)
+    annotations = load_workflow_request(annotation_path, "goldset_annotations")
+    documents = _frozen_documents(samples, annotations, req["test_only"], req["task_id"],
+        req["expected_producer"], req["allow_controlled_test"])
+    answer_doc, blind, manifest = documents["answers.json"], documents["blind-input.json"], documents["goldset-manifest.json"]
+    for name, value in (("goldset_answers", answer_doc), ("goldset_blind_input", blind), ("goldset_manifest", manifest)):
+        validate_workflow_document(value, name)
+    out = {name: canonical_json(value) for name, value in documents.items()}
+    inputs = [{"role": "export_stage_manifest", "path": str(Path(req["export_stage_manifest_path"]).resolve()), "sha256": hash_file(Path(req["export_stage_manifest_path"]))},
+        {"role": "annotations", "path": str(annotation_path), "sha256": hash_file(annotation_path)},
+        {"role": "freeze_request", "path": str(request_path.resolve()), "sha256": hash_file(request_path)}]
+    record = build_workflow_stage_record(job=job, stage_id=req["stage_id"], stage_type="goldset_freeze", request=req,
+        inputs=inputs, outputs=[{"path": name, "sha256": _sha(value)} for name, value in sorted(out.items())])
+    made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, req["stage_id"]), record=record, output_bytes=out)
+    return _response("complete", "frozen_test_only" if req["test_only"] else "human_confirmed", [*out, "stage-manifest.json"])
+
+
+def _evaluate(request_path: Path) -> int:
+    req = load_workflow_request(request_path, "goldset_evaluate_request")
+    job = validate_workflow_job(Path(req["manifest_path"]))
+    frozen = validate_workflow_stage(Path(req["freeze_stage_manifest_path"]), expected_stage_type="goldset_freeze", allow_controlled_test=req["allow_controlled_test"])
+    blind = load_workflow_request(frozen["output_paths"]["blind-input.json"], "goldset_blind_input")
+    answers = load_workflow_request(frozen["output_paths"]["answers.json"], "goldset_answers")
+    manifest = load_workflow_request(frozen["output_paths"]["goldset-manifest.json"], "goldset_manifest")
+    if manifest["answers_sha256"] != _sha(canonical_json(answers)) or manifest["samples_sha256"] != blind["samples_sha256"] or answers["samples_sha256"] != blind["samples_sha256"]:
+        raise WorkflowError("frozen_goldset_changed", "Frozen samples or answers fail their committed hashes.")
+    freeze_roles = {item["role"]: item["path"] for item in frozen["manifest"]["inputs"]}
+    export_stage = validate_workflow_stage(Path(freeze_roles["export_stage_manifest"]), expected_stage_type="goldset_export",
+        allow_controlled_test=req["allow_controlled_test"])
+    export_roles = {item["role"]: item["path"] for item in export_stage["manifest"]["inputs"]}
+    requirements_stage = load_requirements_stage(Path(export_roles["requirements_stage_manifest"]),
+        allow_controlled_test=req["allow_controlled_test"])
+    semantic_stage = load_semantic_stage(Path(export_roles["semantic_stage_manifest"]),
+        allow_controlled_test=req["allow_controlled_test"])
+    recomputed_samples = _build_samples(job, requirements_stage, semantic_stage)
+    stored_samples = load_workflow_request(export_stage["output_paths"]["samples.json"], "goldset_samples")
+    if recomputed_samples != stored_samples:
+        raise WorkflowError("frozen_goldset_changed", "Exported samples differ from current typed source, requirement and semantic evidence.")
+    freeze_request_path = resolve_local_path(freeze_roles["freeze_request"], require_exists=True)
+    freeze_request = load_workflow_request(freeze_request_path, "goldset_freeze_request")
+    if _sha(canonical_json(freeze_request)) != frozen["manifest"]["request_sha256"]:
+        raise WorkflowError("frozen_goldset_changed", "Freeze stage request differs from its committed request hash.")
+    annotation_path = resolve_local_path(freeze_roles["annotations"], require_exists=True)
+    annotations = load_workflow_request(annotation_path, "goldset_annotations")
+    recomputed_docs = _frozen_documents(stored_samples, annotations, answers["test_only"], freeze_request["task_id"],
+        freeze_request["expected_producer"], freeze_request["allow_controlled_test"])
+    for name, value in recomputed_docs.items():
+        if canonical_json(value) != frozen["output_paths"][name].read_bytes():
+            raise WorkflowError("frozen_goldset_changed", "Frozen answers, blind input or manifest differ from their user annotations and samples.")
+    task = blind
+    scope = {key: task[key] for key in ("job_id", "input_identity", "source_sha256", "samples")}
+    expected_task_request = _sha(canonical_json({key: value for key, value in task.items() if key != "request_sha256"}))
+    if _sha(canonical_json(scope)) != task["input_sha256"] or expected_task_request != task["request_sha256"]:
+        raise WorkflowError("blind_task_integrity_error", "Blind task input or request hash fails recomputation.")
+    if (blind["job_id"], blind["input_identity"], blind["source_sha256"]) != (job["manifest"]["job_id"], job["manifest"]["input_identity"], job["manifest"]["source_sha256"]):
+        raise WorkflowError("goldset_identity_mismatch", "Frozen blind input belongs to a different job or registered source.")
+    result_path = resolve_local_path(req["result_path"], require_exists=True)
+    result = load_workflow_request(result_path, "goldset_result")
+    if result["task_id"] != task["task_id"] or result["task_kind"] != "semantic_review":
+        raise WorkflowError("evaluation_task_mismatch", "Model result must match the exported semantic task.")
+    has_trace = validate_task_execution(task, result, None)
+    task_samples = {sample["sample_id"]: sample for sample in task["samples"]}
+    for sample in blind["samples"]:
+        submitted = task_samples.get(sample["sample_id"])
+        if submitted != sample:
+            raise WorkflowError("goldset_sample_stale", "Blind task and frozen samples differ.")
+    score = score_goldset_results(blind["samples"], answers["answers"], result["result"]["samples"], execution_evidence=has_trace)
+    report = {"schema_version": "1.0", **score,
+        "execution_evidence": "bound" if has_trace else "missing", "test_only": bool(blind["test_only"] or task["test_only"]),
+        "input_kind": blind["input_kind"], "source_execution_kind": blind["source_execution_kind"],
+        "model_execution_kind": result["producer"]["execution_kind"], "execution_kind": "controlled_test" if "controlled_test" in {blind["execution_kind"], result["producer"]["execution_kind"]} else "codex_task",
+        "evidence_kind": "test_only" if blind["test_only"] or result["producer"]["execution_kind"] == "controlled_test" else "actual",
+    }
+    validate_workflow_document(report, "goldset_evaluation_report")
+    out = {"evaluation-report.json": canonical_json(report)}
+    inputs = [{"role": "freeze_stage_manifest", "path": str(Path(req["freeze_stage_manifest_path"]).resolve()), "sha256": hash_file(Path(req["freeze_stage_manifest_path"]))},
+        {"role": "result", "path": str(result_path), "sha256": hash_file(result_path)}]
+    record = build_workflow_stage_record(job=job, stage_id=req["stage_id"], stage_type="goldset_evaluate", request=req,
+        inputs=inputs, outputs=[{"path": name, "sha256": _sha(value)} for name, value in out.items()])
+    made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, req["stage_id"]), record=record, output_bytes=out)
+    return _response("complete", "evaluated" if score["status"] == "scored" else "insufficient_evidence", [*out, "stage-manifest.json"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_utf8_output()
+    parser = argparse.ArgumentParser(description=__doc__)
+    subs = parser.add_subparsers(dest="command", required=True)
+    for name in ("export", "freeze", "evaluate"):
+        child = subs.add_parser(name)
+        child.add_argument("--request", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        path = resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd() / args.request), require_exists=True)
+        return {"export": _export, "freeze": _freeze, "evaluate": _evaluate}[args.command](path)
+    except WorkflowError as error:
+        return _response("conflict" if error.code in {"stage_conflict", "stage_input_changed", "stale_task", "frozen_goldset_changed"} else "blocked" if error.code in {"controlled_test_forbidden", "goldset_samples_empty"} else "rejected", error.code)
+    except ContractError as error:
+        return _response("rejected", error.code)
+    except (OSError, ValueError, KeyError, TypeError):
+        return _response("rejected", "filesystem_or_manifest_error")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
