@@ -91,10 +91,31 @@ class AuditBundleCliTests(unittest.TestCase):
         sampling=manifest.parent/"workflow-stages"/f"sample-audit{suffix}"/"stage-manifest.json"
         return manifest,articles,requirement,sampling
 
+    def add_controlled_translation(self, root: Path, manifest: Path, articles: Path) -> Path:
+        article_record=json.loads(articles.read_text(encoding="utf-8"))
+        inputs={item["role"]:Path(item["path"]) for item in article_record["inputs"]}
+        candidate=inputs["candidate_stage_manifest"]
+        advance=inputs["source_advance_manifest"]
+        candidate_data=json.loads((candidate.parent/"candidates.json").read_text(encoding="utf-8"))
+        block=candidate_data["blocks"][0]
+        from tests.workflow_fixtures import import_controlled_translation
+        translation=import_controlled_translation(root,manifest,candidate,advance,block,block["original_text"],suffix="bundle-provenance")
+        ready=json.loads((advance.parent/"draft-input.json").read_text(encoding="utf-8"))["ready_for_draft"]
+        request=root/"translated-articles-request.json"
+        request.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),
+            "stage_id":"articles-bundle-provenance","candidate_stage_manifest_path":str(candidate),
+            "source_advance_manifest_path":str(advance),"translation_stage_manifest_paths":[str(translation)],
+            "expected_block_ids":ready,"allow_controlled_test":True}),encoding="utf-8")
+        built=subprocess.run([sys.executable,"-X","utf8",str(ROOT/"scripts"/"draft_articles.py"),
+            "build","--request",str(request)],cwd=ROOT,capture_output=True,text=True,encoding="utf-8")
+        self.assertEqual(built.returncode,0,built.stdout+built.stderr)
+        return manifest.parent/"workflow-stages"/"articles-bundle-provenance"/"stage-manifest.json"
+
     def test_typed_dependencies_render_source_bound_draft_bundle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="esa-audit-bundle-") as temporary:
             root=Path(temporary)
             manifest,articles,requirements,sampling=self.prepare_bundle_inputs(root)
+            articles=self.add_controlled_translation(root,manifest,articles)
             request=root/"bundle-request.json"
             payload={"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"bundle-audit",
                 "articles_stage_manifest_path":str(articles),"requirements_stage_manifest_paths":[str(requirements)],
@@ -109,6 +130,8 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertTrue(bundle["test_only"])
             self.assertEqual(bundle["execution_kind"],"controlled_test")
             self.assertIn("test_only",bundle["provenance"]["evidence_kind"])
+            self.assertEqual(bundle["provenance"]["source_execution_kind"],["actual_local"])
+            self.assertEqual(bundle["provenance"]["model_execution_kind"],["controlled_test"])
             self.assertFalse(bundle["professional_approval"])
             self.assertEqual(bundle["packages"][0]["review_status"],"pending")
             self.assertEqual(bundle["packages"][0]["execution_kind"],"controlled_test")

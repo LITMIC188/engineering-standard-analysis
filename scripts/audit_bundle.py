@@ -132,9 +132,17 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     input_kind = articles["report"]["input_kind"]
     if sampling["input_kind"]!=input_kind or any(item["requirements"]["input_kind"]!=input_kind for item in requirements):
         raise WorkflowError("upstream_input_kind_mismatch","Required stage input kinds differ.")
-    source_execution_kinds={articles["report"]["execution_kind"],sampling["execution_kind"]}
+    source_execution_kinds={articles["report"]["execution_kind"]}
     source_execution_kinds.update(item["requirements"]["source_execution_kind"] for item in requirements)
     model_execution_kinds={item["requirements"]["model_execution_kind"] for item in requirements}
+    for block in articles["blocks"]:
+        lineage=block.get("translation_lineage")
+        if isinstance(lineage,dict):
+            producer=lineage.get("producer")
+            if isinstance(producer,dict) and producer.get("execution_kind"):
+                model_execution_kinds.add(producer["execution_kind"])
+    sampling_execution_kinds={sampling["execution_kind"]}
+    optional_execution_kinds=set()
     evidence_kinds={sampling["evidence_kind"]}
     evidence_kinds.update(item["requirements"]["evidence_kind"] for item in requirements)
     test_only=bool(articles["report"]["test_only"] or sampling["test_only"] or
@@ -144,12 +152,11 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             raise WorkflowError("upstream_input_kind_mismatch", "Optional evidence has a different input_kind.")
         test_only = test_only or bool(report.get("test_only"))
         if report.get("evidence_kind"): evidence_kinds.add(report["evidence_kind"])
+        optional_execution_kinds.add(report["execution_kind"])
         if report["_check_kind"]=="semantic":
             model_execution_kinds.add(report["execution_kind"])
-        else:
-            source_execution_kinds.add(report.get("source_execution_kind",report["execution_kind"]))
     if articles["report"]["test_only"]: evidence_kinds.add("test_only")
-    execution_kinds=source_execution_kinds|model_execution_kinds
+    execution_kinds=source_execution_kinds|sampling_execution_kinds|optional_execution_kinds|model_execution_kinds
     if "controlled_test" in execution_kinds: test_only=True
     if test_only: evidence_kinds.add("test_only")
     else: evidence_kinds.add("actual")
@@ -190,6 +197,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "open_card_ids":card_ids,
             "input_kind":input_kind,"execution_kind":execution_kind,
             "source_execution_kind":sorted(source_execution_kinds),
+            "sampling_execution_kind":sorted(sampling_execution_kinds),
+            "optional_execution_kind":sorted(optional_execution_kinds),
             "model_execution_kind":sorted(model_execution_kinds),
             "evidence_kind":sorted(evidence_kinds)}
         packages.append(entry)
@@ -259,6 +268,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
         "attachments":attachments,
         "cards":staged_cards,"sampling_material":{"path":"staging/sampling-review.md","sha256":hashlib.sha256(sampling_material).hexdigest()},
         "provenance":{"source_execution_kind":sorted(source_execution_kinds),
+            "sampling_execution_kind":sorted(sampling_execution_kinds),
+            "optional_execution_kind":sorted(optional_execution_kinds),
             "model_execution_kind":sorted(model_execution_kinds),"evidence_kind":sorted(evidence_kinds)},
         "optional_checks":{"semantic":"not_executed" if not any(r.get("_check_kind")=="semantic" for r in optional_reports) else "pending_review",
                             "reference":"not_executed" if not any(r.get("_check_kind")=="reference" for r in optional_reports) else "pending_review"},"professional_approval":False,
