@@ -1,0 +1,6 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object","additionalProperties":false,
+  "required":["schema_version","source_identity","packages","conflicts","input_kind","execution_kind","test_only"],
+  "properties":{"schema_version":{"const":"1.0"},"source_identity":{"type":"object"},"packages":{"type":"array","items":{"type":"object","required":["stable_id","topic","item_ids","requirement_ids","package_version"],"properties":{"stable_id":{"type":"string"},"topic":{"type":"string"},"item_ids":{"type":"array","items":{"type":"string"},"uniqueItems":true},"requirement_ids":{"type":"array","items":{"type":"string"},"uniqueItems":true},"package_version":{"type":"string"}},"additionalProperties":false}},"conflicts":{"type":"array"},"input_kind":{"enum":["synthetic","user_provided"]},"execution_kind":{"enum":["actual_local","controlled_test"]},"test_only":{"type":"boolean"}}
+}

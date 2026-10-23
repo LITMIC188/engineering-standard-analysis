@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "articles_stage_manifest_path", "requirements_stage_manifest_paths", "sampling_stage_manifest_path", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "minLength": 1},
+    "articles_stage_manifest_path": {"type": "string", "minLength": 1},
+    "requirements_stage_manifest_paths": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "sampling_stage_manifest_path": {"type": "string", "minLength": 1},
+    "semantic_stage_manifest_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "reference_stage_manifest_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "allow_controlled_test": {"type": "boolean"}
+  }
+}
