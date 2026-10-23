@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/historical_import_request.schema.json",
+  "title": "Historical batch import request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "batch_path", "mapping_path", "source_sha256", "input_kind", "evidence_kind", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "batch_path": {"type": "string", "minLength": 1},
+    "mapping_path": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "evidence_kind": {"enum": ["test_only", "actual"]},
+    "allow_controlled_test": {"type": "boolean"}
+  },
+  "allOf": [
+    {"if": {"properties": {"evidence_kind": {"const": "actual"}}}, "then": {"properties": {"input_kind": {"const": "user_provided"}}}},
+    {"if": {"properties": {"evidence_kind": {"const": "test_only"}}}, "then": {"properties": {"input_kind": {"const": "synthetic"}, "allow_controlled_test": {"const": true}}}}
+  ]
+}

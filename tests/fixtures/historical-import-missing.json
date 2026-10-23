@@ -1,0 +1,1 @@
+{"schema_version":"1.0","manifest_path":"C:/missing-job/manifest.json","stage_id":"history-001","batch_path":"C:/missing-history/batch.json","mapping_path":"C:/missing-history/mapping.json","source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","input_kind":"synthetic","evidence_kind":"test_only","allow_controlled_test":true}

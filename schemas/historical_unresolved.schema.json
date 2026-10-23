@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/historical_unresolved.schema.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "batch_id", "source_sha256", "input_kind", "evidence_kind", "test_only", "unresolved_facts", "mapping_conflicts", "evidence_gaps", "missing_evidence"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "batch_id": {"type": "string"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "evidence_kind": {"enum": ["test_only", "actual"]}, "test_only": {"type": "boolean"},
+    "unresolved_facts": {"type": "array", "items": {"type": "string"}},
+    "mapping_conflicts": {"type": "array", "items": {"type": "string"}},
+    "evidence_gaps": {"type": "array", "items": {"type": "string"}},
+    "missing_evidence": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+  }
+}
