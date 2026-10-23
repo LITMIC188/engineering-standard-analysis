@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "requirements_execution_kind", "requirements_source_execution_kind", "requirements_model_execution_kind", "requirements_evidence_kind", "evidence_kind", "source_mode", "producer", "test_only", "samples"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "minLength": 1}, "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_kind": {"enum": ["synthetic", "user_provided"]},
+    "execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "model_execution_kind": {"enum": ["codex_task", "controlled_test"]},
+    "requirements_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "requirements_source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "requirements_model_execution_kind": {"enum": ["codex_task", "controlled_test"]},
+    "requirements_evidence_kind": {"enum": ["actual", "test_only"]},
+    "source_mode": {"enum": ["source_only", "paired_translation"]},
+    "evidence_kind": {"enum": ["actual", "test_only"]},
+    "producer": {"type": "object", "additionalProperties": false, "required": ["execution_kind", "model", "effort", "task_ref"], "properties": {
+      "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "model": {"type": "string", "minLength": 1},
+      "effort": {"type": "string", "minLength": 1}, "task_ref": {"type": "string", "minLength": 1}
+    }},
+    "test_only": {"type": "boolean"},
+    "samples": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+      "required": ["sample_id", "block_id", "category", "source_span", "translation_required", "translation_span", "source_locator", "source_text", "translation_text", "source_content_sha256", "translation_content_sha256", "uncertain"],
+      "properties": {
+        "sample_id": {"type": "string", "minLength": 1}, "block_id": {"type": "string", "minLength": 1},
+        "category": {"enum": ["number", "unit", "negation", "condition", "safety"]},
+        "source_span": {"$ref": "#/$defs/span"}, "translation_required": {"type": "boolean"},
+        "translation_span": {"anyOf": [{"$ref": "#/$defs/span"}, {"type": "null"}]},
+        "source_locator": {"anyOf": [{"$ref": "#/$defs/source_locator"}, {"type": "null"}]},
+        "source_text": {"type": "string", "minLength": 1}, "translation_text": {"type": ["string", "null"]},
+        "source_content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "translation_content_sha256": {"anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$"}, {"type": "null"}]}, "uncertain": {"type": "boolean"}
+      }
+    }}
+  },
+  "allOf": [
+    {"if": {"properties": {"source_mode": {"const": "source_only"}}, "required": ["source_mode"]},
+     "then": {"properties": {"samples": {"items": {"properties": {"translation_required": {"const": false}, "translation_span": {"type": "null"}, "source_locator": {"$ref": "#/$defs/source_locator"}, "translation_text": {"type": "null"}, "translation_content_sha256": {"type": "null"}}}}}}},
+    {"if": {"properties": {"source_mode": {"const": "paired_translation"}}, "required": ["source_mode"]},
+     "then": {"properties": {"samples": {"items": {"properties": {"translation_required": {"const": true}, "translation_span": {"$ref": "#/$defs/span"}, "source_locator": {"type": "null"}, "translation_text": {"type": "string", "minLength": 1}, "translation_content_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}}}}
+  ],
+  "$defs": {"source_locator": {"type": "object", "additionalProperties": false, "required": ["path", "sha256", "pdf_page", "locator", "block_id"],
+    "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "pdf_page": {"type": "integer", "minimum": 1}, "locator": {"type": "string", "minLength": 1}, "block_id": {"type": "string", "minLength": 1}}},
+    "span": {"type": "object", "additionalProperties": false, "required": ["start", "end", "quote"],
+    "properties": {"start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 1}, "quote": {"type": "string", "minLength": 1}}}}
+}
