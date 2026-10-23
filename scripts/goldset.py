@@ -197,11 +197,19 @@ def load_goldset_stage(stage_manifest_path: Path, *, allow_controlled_test: bool
     stage = validate_workflow_stage(stage_manifest_path, allow_controlled_test=allow_controlled_test)
     kind = stage["manifest"]["stage_type"]
     roles = {item["role"]: item["path"] for item in stage["manifest"]["inputs"]}
+
+    def require_same_registered_job(other_stage: dict[str, Any]) -> None:
+        identity = ("job_id", "input_identity", "standard_id", "edition", "source_sha256")
+        if any(stage["manifest"].get(key) != other_stage["manifest"].get(key) for key in identity):
+            raise WorkflowError("goldset_identity_mismatch", "Linked goldset stages must belong to the same registered source.")
+
     if kind == "goldset_export":
         if set(roles) != {"requirements_stage_manifest", "semantic_stage_manifest"}:
             raise WorkflowError("goldset_lineage_invalid", "Goldset export must bind exactly its typed requirement and semantic stages.")
         req_stage = load_requirements_stage(Path(roles["requirements_stage_manifest"]), allow_controlled_test=allow_controlled_test)
         sem_stage = load_semantic_stage(Path(roles["semantic_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        require_same_registered_job(req_stage["stage"])
+        require_same_registered_job(sem_stage["stage"])
         samples = _build_samples(stage["job"], req_stage, sem_stage)
         task = {"schema_version": "1.0", "samples_sha256": _sha(canonical_json(samples)),
             "samples": [{k: v for k, v in item.items() if k != "uncertain"} for item in samples["samples"]],
@@ -221,7 +229,11 @@ def load_goldset_stage(stage_manifest_path: Path, *, allow_controlled_test: bool
         if set(roles) != {"export_stage_manifest", "annotations", "freeze_request"}:
             raise WorkflowError("goldset_lineage_invalid", "Goldset freeze must bind its export, user annotations and freeze request.")
         exported = load_goldset_stage(Path(roles["export_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        require_same_registered_job(exported["stage"])
         request = load_workflow_request(resolve_local_path(roles["freeze_request"], require_exists=True), "goldset_freeze_request")
+        if (_sha(canonical_json(request)) != stage["manifest"]["request_sha256"] or
+                request["stage_id"] != stage["manifest"]["stage_id"]):
+            raise WorkflowError("goldset_lineage_invalid", "Freeze request does not match its committed stage identity and hash.")
         annotations = load_workflow_request(resolve_local_path(roles["annotations"], require_exists=True), "goldset_annotations")
         documents = _frozen_documents(exported["samples"], annotations, request["test_only"], request["task_id"],
             request["expected_producer"], request["allow_controlled_test"])
@@ -238,7 +250,10 @@ def load_goldset_stage(stage_manifest_path: Path, *, allow_controlled_test: bool
         if set(roles) != {"freeze_stage_manifest", "result"}:
             raise WorkflowError("goldset_lineage_invalid", "Goldset evaluation must bind exactly its frozen goldset and model result.")
         frozen = load_goldset_stage(Path(roles["freeze_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        require_same_registered_job(frozen["stage"])
         blind = frozen["blind-input.json"]
+        if any(blind.get(key) != stage["manifest"].get(key) for key in ("job_id", "input_identity", "source_sha256")):
+            raise WorkflowError("goldset_identity_mismatch", "Evaluation result must use the exact registered source frozen in this job.")
         result = load_workflow_request(resolve_local_path(roles["result"], require_exists=True), "goldset_result")
         if result["task_id"] != blind["task_id"] or result["task_kind"] != "semantic_review":
             raise WorkflowError("evaluation_task_mismatch", "Model result does not belong to this frozen blind task.")
