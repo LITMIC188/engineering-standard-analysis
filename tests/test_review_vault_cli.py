@@ -131,6 +131,16 @@ class ReviewVaultCliTests(unittest.TestCase):
             exit_code = review_vault.main([command, "--request", str(request)])
         return exit_code, json.loads(stdout.getvalue())
 
+    def resign_stage_output(self, stage_path: Path, output_name: str, value: dict) -> None:
+        import workflow_contract
+        output_path = stage_path.parent / output_name
+        output_path.write_bytes(workflow_contract.canonical_json(value))
+        stage = json.loads(stage_path.read_text(encoding="utf-8"))
+        output = next(item for item in stage["outputs"] if item["path"] == output_name)
+        output["sha256"] = hashlib.sha256(output_path.read_bytes()).hexdigest()
+        stage["manifest_sha256"] = workflow_contract.workflow_stage_sha256(stage)
+        stage_path.write_bytes(workflow_contract.canonical_json(stage))
+
     def test_plan_writes_diff_report_in_job_and_does_not_write_review_vault(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tmp_review_vault_plan_", dir=ROOT / "tests") as temporary:
             root = Path(temporary)
@@ -273,6 +283,53 @@ class ReviewVaultCliTests(unittest.TestCase):
                 review_vault.load_review_vault_verify_stage(verify_stage_path, allow_controlled_test=True)
             self.assertFalse(any(item["path"].endswith("decision.json") for item in json.loads(
                 (manifest.parent / "workflow-stages" / "review-apply" / "transaction-manifest.json").read_text(encoding="utf-8"))["files"]))
+
+    def test_verify_loader_rejects_extra_or_omitted_proofs_and_changed_package_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tmp_rvproof_", dir=ROOT / "tests") as temporary:
+            root = Path(temporary)
+            manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
+            apply_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                                stage_id="review-apply", allow_write=True)
+            self.assertEqual(self.controlled_invoke("apply", apply_request, review_root)[0], 0)
+            transaction = json.loads((manifest.parent / "workflow-stages" / "review-apply" / "transaction-manifest.json").read_text(encoding="utf-8"))
+            decision = review_root / "audit-packages" / "review" / "decision.json"
+            decision.parent.mkdir(parents=True)
+            decision.write_text('{"decision":"accept"}', encoding="utf-8")
+            verify_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                                 stage_id="review-verify")
+            value = json.loads(verify_request.read_text(encoding="utf-8"))
+            value["transaction_stage_manifest_path"] = str(manifest.parent / "workflow-stages" / "review-apply" / "stage-manifest.json")
+            value["decision_relative_paths"] = ["review/decision.json"]
+            verify_request.write_text(json.dumps(value), encoding="utf-8")
+            self.assertEqual(self.controlled_invoke("verify", verify_request, review_root)[0], 0)
+            import review_vault
+            stage_path = manifest.parent / "workflow-stages" / "review-verify" / "stage-manifest.json"
+            report_path = stage_path.parent / "verify-report.json"
+            original = json.loads(report_path.read_text(encoding="utf-8"))
+            staged_note = review_root / transaction["files"][0]["path"]
+            staged_hash = hashlib.sha256(staged_note.read_bytes()).hexdigest()
+            extra = dict(original["user_materials"][0])
+            extra.update({"path": str(staged_note), "relative_path": transaction["files"][0]["path"],
+                          "file_sha256": staged_hash, "readback_sha256": staged_hash})
+            forged = dict(original)
+            forged["user_materials"] = [*original["user_materials"], extra]
+            self.resign_stage_output(stage_path, "verify-report.json", forged)
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_verify_stage(stage_path, allow_controlled_test=True)
+            forged = dict(original)
+            forged["user_materials"] = []
+            self.resign_stage_output(stage_path, "verify-report.json", forged)
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_verify_stage(stage_path, allow_controlled_test=True)
+            forged = dict(original)
+            forged["files"] = forged["files"][1:]
+            self.resign_stage_output(stage_path, "verify-report.json", forged)
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_verify_stage(stage_path, allow_controlled_test=True)
+            self.resign_stage_output(stage_path, "verify-report.json", original)
+            staged_note.write_bytes(b"modified audit draft")
+            with self.assertRaises(review_vault.ReviewVaultError):
+                review_vault.load_review_vault_verify_stage(stage_path, allow_controlled_test=True)
 
     def test_rollback_preserves_external_edit_and_reports_conflict(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tmp_review_vault_rollback_", dir=ROOT / "tests") as temporary:

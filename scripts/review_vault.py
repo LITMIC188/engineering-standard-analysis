@@ -794,6 +794,12 @@ def load_review_vault_verify_stage(stage_manifest_path: str | Path, *,
                                "Resolve verify conflicts and create a new complete verify stage.")
     expected_root = transaction_value["review_vault_root"]
     expected_bundle_hash = hash_file(bundle_path)
+    expected_provenance = {"input_kind": context["bundle"]["input_kind"],
+                           "execution_kind": context["bundle"]["execution_kind"]}
+    if (report["test_only"] != transaction["test_only"] or report["test_only"] != context["test_only"]
+            or transaction_value["provenance"] != expected_provenance):
+        raise ReviewVaultError("conflict", "verify_evidence_class_mismatch", "The verify report or apply transaction evidence class does not match validated bundle provenance.",
+                               "Preserve the evidence and regenerate it through the validated workflow.")
     if (report["command"] != "verify" or report["job_id"] != record["job_id"]
             or report["stage_id"] != record["stage_id"] or report["review_vault_root"] != expected_root
             or report["target_scope"] != transaction_value["target_scope"]
@@ -802,7 +808,26 @@ def load_review_vault_verify_stage(stage_manifest_path: str | Path, *,
             or resolve_local_path(report["transaction_stage_manifest_path"], require_exists=True) != transaction_stage_path):
         raise ReviewVaultError("conflict", "verify_transaction_binding_mismatch", "The verify report is not bound to this job, bundle, root, scope, and apply transaction.",
                                "Preserve the verify evidence and inspect its transaction binding.")
+    tx_files = {item["path"]: item for item in transaction_value["files"]}
+    report_files = {item["path"]: item for item in report["files"]}
+    if len(report_files) != len(report["files"]) or set(report_files) != set(tx_files):
+        raise ReviewVaultError("conflict", "verify_file_set_mismatch", "The verify report does not cover exactly the committed transaction file set.",
+                               "Re-run verify and preserve a complete file report.")
+    for path, tx_item in tx_files.items():
+        reported = report_files[path]
+        current = _inside(Path(expected_root), path, require_file=True)
+        if (reported["action"] != "verified" or reported["source_path"] != tx_item["source_path"]
+                or reported["sha256"] != tx_item["sha256"] or reported["before_sha256"] != tx_item["before_sha256"]
+                or hash_file(current) != tx_item["sha256"]):
+            raise ReviewVaultError("conflict", "verify_file_bytes_mismatch", "A verified Vault file report or current file bytes differ from the committed transaction.",
+                                   "Re-run verify after resolving changed package bytes.")
     materials = report["user_materials"]
+    requested_paths = {(context["scope"] / _safe_relative(value)).as_posix()
+                       for value in request.get("decision_relative_paths", [])}
+    proof_paths = [material.get("relative_path") for material in materials]
+    if len(proof_paths) != len(set(proof_paths)) or set(proof_paths) != requested_paths:
+        raise ReviewVaultError("conflict", "verify_material_set_mismatch", "Verify user-material evidence does not exactly match the requested decision paths.",
+                               "Re-run verify with one proof for every requested material and no extra paths.")
     for material in materials:
         if (material["review_vault_root"] != expected_root
                 or material["transaction_id"] != transaction_value["transaction_id"]
