@@ -1,0 +1,6 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object","additionalProperties":false,
+  "required":["schema_version","job_id","input_identity","stage_id","status","code","quality_epoch","pause_events","rendered_body_files","professional_approval"],
+  "properties":{"schema_version":{"const":"1.0"},"job_id":{"type":"string"},"input_identity":{"type":"string"},"stage_id":{"type":"string"},"status":{"const":"blocked"},"code":{"const":"quality_paused"},"quality_epoch":{"type":["string","integer","null"]},"pause_events":{"type":"array","items":{"type":"object"}},"rendered_body_files":{"const":[]},"professional_approval":{"const":false}}
+}

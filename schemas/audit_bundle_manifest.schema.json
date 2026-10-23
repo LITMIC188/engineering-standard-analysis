@@ -1,0 +1,12 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object","additionalProperties":false,
+  "required":["schema_version","job_id","input_identity","standard_id","edition","source_sha256","status","input_kind","execution_kind","test_only","provenance","packages","attachments","cards","sampling_material","optional_checks","professional_approval","notes_created","unresolved_count"],
+  "properties":{
+    "schema_version":{"const":"1.0"},"job_id":{"type":"string","minLength":1},"input_identity":{"type":"string","minLength":1},
+    "standard_id":{"type":"string","minLength":1},"edition":{"type":"string","minLength":1},"source_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+    "status":{"const":"draft_pending_review"},"input_kind":{"enum":["synthetic","user_provided"]},"execution_kind":{"enum":["actual_local","controlled_test"]},"test_only":{"type":"boolean"},
+    "provenance":{"type":"object","required":["source_execution_kind","sampling_execution_kind","optional_execution_kind","model_execution_kind","evidence_kind"],"properties":{"source_execution_kind":{"$ref":"#/$defs/executionKinds"},"sampling_execution_kind":{"$ref":"#/$defs/executionKinds"},"optional_execution_kind":{"$ref":"#/$defs/executionKinds"},"model_execution_kind":{"$ref":"#/$defs/executionKinds"},"evidence_kind":{"type":"array","items":{"enum":["actual","test_only"]},"uniqueItems":true}},"additionalProperties":false},"packages":{"type":"array"},"attachments":{"type":"array","items":{"type":"object","required":["path","sha256","source_path"],"properties":{"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"source_path":{"type":"string"}},"additionalProperties":false}},"cards":{"type":"array"},"sampling_material":{"type":"object","required":["path","sha256"],"properties":{"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"additionalProperties":false},"optional_checks":{"type":"object"},"professional_approval":{"const":false},"notes_created":{"type":"integer","minimum":0},"unresolved_count":{"type":"integer","minimum":0}
+  },
+  "$defs":{"executionKinds":{"type":"array","items":{"enum":["actual_local","controlled_test"]},"uniqueItems":true}}
+}

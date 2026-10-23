@@ -1,0 +1,518 @@
+"""Render source-bound audit packages into a safe Obsidian staging bundle."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from draft_articles import load_articles_stage
+from job_contract import ContractError, canonical_json, hash_file, is_link_or_reparse, is_within, load_json, resolve_local_path
+from json_io import configure_utf8_output
+from requirements_draft import load_requirements_stage
+from sampling import load_sampling_stage
+from workflow_contract import (WorkflowError, build_workflow_stage_record, commit_workflow_stage,
+    load_workflow_request, resolve_workflow_stage_directory, validate_workflow_document,
+    validate_workflow_job, validate_workflow_stage)
+
+
+EXIT = {"complete": 0, "blocked": 2, "rejected": 3, "conflict": 4}
+
+
+def _say(status: str, code: str, files: list[str] | None = None, message: str = "") -> int:
+    print(json.dumps({"status":status,"code":code,"output_files":files or [],
+        "next_steps":[] if status == "complete" else ([message] if message else ["Resolve the reported issue and retry with a new stage_id."])},
+        ensure_ascii=False, sort_keys=True))
+    return EXIT[status]
+
+
+def _identity(value: dict[str, Any], manifest: dict[str, Any]) -> None:
+    for key in ("job_id", "input_identity", "standard_id", "edition", "source_sha256"):
+        if value.get(key) != manifest.get(key):
+            raise WorkflowError("upstream_identity_mismatch", f"An upstream stage differs in {key}.")
+
+
+def _requirements_source_blocks(requirements: list[dict[str,Any]], identity: dict[str,Any], *,
+                               allow_controlled_test: bool) -> dict[str,dict[str,Any]]:
+    blocks:dict[str,dict[str,Any]]={}
+    for loaded in requirements:
+        roles={item["role"]:item["path"] for item in loaded["stage"]["manifest"]["inputs"]}
+        task_manifest=roles.get("task_stage_manifest")
+        if not isinstance(task_manifest,str):
+            raise WorkflowError("requirements_source_scope_missing","A typed requirements stage is missing its bound export task.")
+        task_stage=validate_workflow_stage(Path(task_manifest),expected_stage_type="requirements_export",
+                                           allow_controlled_test=allow_controlled_test)
+        task=load_json(task_stage["output_paths"]["task.json"])
+        _identity(task,identity)
+        if task.get("source_mode")!=loaded["requirements"].get("source_mode"):
+            raise WorkflowError("requirements_source_scope_mismatch","Requirements output and bound task disagree on ready or pending-review scope.")
+        for block in task.get("blocks",[]):
+            block_id=block.get("block_id")
+            if not isinstance(block_id,str) or not isinstance(block.get("original_text"),str) or not isinstance(block.get("source"),dict):
+                raise WorkflowError("requirements_source_scope_invalid","A bound requirements task contains an invalid source block.")
+            previous=blocks.get(block_id)
+            if previous is not None and not _same_source_block(previous,block):
+                raise WorkflowError("source_block_identity_conflict","A source block ID resolves to different contents across requirements tasks.")
+            blocks[block_id]=block
+    return blocks
+
+
+def _sha(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
+def _same_source_block(left:dict[str,Any], right:dict[str,Any])->bool:
+    return (left.get("block_id")==right.get("block_id") and
+        left.get("original_text")==right.get("original_text") and
+        canonical_json(left.get("source"))==canonical_json(right.get("source")))
+
+
+def _frontmatter(values: dict[str, Any]) -> str:
+    lines = ["---"]
+    for key, value in values.items():
+        if isinstance(value, list):
+            lines.append(f"{key}: [{', '.join(json.dumps(v, ensure_ascii=False) for v in value)}]")
+        else:
+            lines.append(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+    lines.extend(["---", ""])
+    return "\n".join(lines)
+
+
+def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: list[dict[str, Any]],
+                   sampling: dict[str, Any], optional_reports: list[dict[str, Any]],
+                   evidence_hashes: list[str], page_images: dict[int,str] | None = None,
+                   attachments: list[dict[str,str]] | None = None,
+                   source_blocks: dict[str,dict[str,Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+    manifest = job["manifest"]
+    raw_rows = [row for loaded in requirements for row in loaded["requirements"]["requirements"]]
+    grouped: dict[str,list[dict[str,Any]]]={}
+    for row in raw_rows: grouped.setdefault(row["requirement_id"],[]).append(row)
+    conflicts=[]
+    req_rows=[]
+    for requirement_id,duplicates in sorted(grouped.items()):
+        distinct={canonical_json(item) for item in duplicates}
+        if len(distinct)>1:
+            conflicts.append({"identity":requirement_id,"reason":"same_identity_different_content",
+                "content_hashes":sorted(_sha(item) for item in duplicates)})
+        else: req_rows.append(duplicates[0])
+    item_owners: dict[str,dict[str,Any]]={}
+    for row in req_rows:
+        for item_id in row["test_item_ids"]:
+            item_owners.setdefault(item_id,{})[row["requirement_id"]]=row
+    ambiguous_items={item_id:owners for item_id,owners in item_owners.items() if len(owners)>1}
+    for item_id,owners in sorted(ambiguous_items.items()):
+        conflicts.append({"identity":item_id,"reason":"test_item_id_ambiguous_requirement",
+            "content_hashes":sorted(_sha({"requirement_id":req_id,"requirement":row}) for req_id,row in owners.items())})
+    if ambiguous_items:
+        req_rows=[row for row in req_rows if not set(row["test_item_ids"]).intersection(ambiguous_items)]
+    by_topic: dict[str, list[dict[str, Any]]] = {}
+    for row in req_rows:
+        topic = row["topic_id"]
+        by_topic.setdefault(topic, []).append(row)
+    packages: list[dict[str, Any]] = []
+    identity_entries: list[dict[str, Any]] = []
+    files: dict[str, bytes] = {}
+    page_images=page_images or {}
+    attachments=attachments or []
+    block_map: dict[str,dict[str,Any]]={block["block_id"]:block for block in articles["blocks"]}
+    for block_id,block in (source_blocks or {}).items():
+        if block_id in block_map and not _same_source_block(block_map[block_id],block):
+            raise WorkflowError("source_block_identity_conflict","A requirements source block differs from the ordinary articles block with the same ID.")
+        if block_id not in block_map:
+            block_map[block_id]=block
+    source_pages=sorted({block_map.get(span["block_id"],{}).get("source",{}).get("pdf_page")
+        for row in req_rows for span in row["source_spans"] if block_map.get(span["block_id"],{}).get("source",{}).get("pdf_page")})
+    source_index=["# Source locator index", "", f"Standard: `{manifest['standard_id']}` · Edition: `{manifest['edition']}`",
+        f"Source SHA256: `{manifest['source_sha256']}`", f"Source file: `{manifest['source_pdf']}`", "",
+        "Page-level citations refer to the registered local source and retain block spans in each package note.", ""]
+    source_index.extend(f"## page-{page}\n\nSource: `{manifest['source_pdf']}#page={page}`" for page in source_pages)
+    files["staging/source-index.md"]=("\n\n".join(source_index)+"\n").encode("utf-8")
+    input_kind = articles["report"]["input_kind"]
+    if sampling["input_kind"]!=input_kind or any(item["requirements"]["input_kind"]!=input_kind for item in requirements):
+        raise WorkflowError("upstream_input_kind_mismatch","Required stage input kinds differ.")
+    source_execution_kinds={articles["report"]["execution_kind"]}
+    source_execution_kinds.update(item["requirements"]["source_execution_kind"] for item in requirements)
+    model_execution_kinds={item["requirements"]["model_execution_kind"] for item in requirements}
+    for block in articles["blocks"]:
+        lineage=block.get("translation_lineage")
+        if isinstance(lineage,dict):
+            producer=lineage.get("producer")
+            if isinstance(producer,dict) and producer.get("execution_kind"):
+                model_execution_kinds.add(producer["execution_kind"])
+    sampling_execution_kinds={sampling["execution_kind"]}
+    optional_execution_kinds=set()
+    evidence_kinds={sampling["evidence_kind"]}
+    evidence_kinds.update(item["requirements"]["evidence_kind"] for item in requirements)
+    test_only=bool(articles["report"]["test_only"] or sampling["test_only"] or
+        any(item["test_only"] for item in requirements))
+    for report in optional_reports:
+        if report.get("input_kind") != input_kind:
+            raise WorkflowError("upstream_input_kind_mismatch", "Optional evidence has a different input_kind.")
+        test_only = test_only or bool(report.get("test_only"))
+        if report.get("evidence_kind"): evidence_kinds.add(report["evidence_kind"])
+        optional_execution_kinds.add(report["execution_kind"])
+        if report["_check_kind"]=="semantic":
+            model_execution_kinds.add(report["execution_kind"])
+    if articles["report"]["test_only"]: evidence_kinds.add("test_only")
+    execution_kinds=source_execution_kinds|sampling_execution_kinds|optional_execution_kinds|model_execution_kinds
+    if "controlled_test" in execution_kinds: test_only=True
+    if test_only: evidence_kinds.add("test_only")
+    else: evidence_kinds.add("actual")
+    if input_kind=="user_provided" and test_only:
+        raise WorkflowError("mixed_test_evidence","User-provided material cannot be mixed with test-only or controlled evidence.")
+    execution_kind="controlled_test" if "controlled_test" in execution_kinds else "actual_local"
+    source_id = {"input_identity":manifest["input_identity"], "source_sha256":manifest["source_sha256"],
+                 "standard_id":manifest["standard_id"], "edition":manifest["edition"]}
+    for topic, rows in sorted(by_topic.items()):
+        item_ids = sorted({item_id for row in rows for item_id in row["test_item_ids"]})
+        requirement_ids = sorted(row["requirement_id"] for row in rows)
+        stable_id = "PKG-" + _sha({"source_identity":source_id, "topic":topic, "item_ids":item_ids})[:24]
+        current_content = [{"requirement":row, "source_sha256":manifest["source_sha256"]} for row in sorted(rows,key=lambda r:r["requirement_id"])]
+        version = "v-" + _sha({"items":current_content, "evidence":sorted(evidence_hashes +
+            [sampling["plan"]["population_sha256"], _sha(articles["report"])])})[:32]
+        related=[report for report in optional_reports if report.get("affected_package_ids") is None or
+                 stable_id in report.get("affected_package_ids",[]) or topic in report.get("affected_package_ids",[])]
+        semantic_reports=[report for report in related if report.get("_check_kind")=="semantic"]
+        reference_reports=[report for report in related if report.get("_check_kind")=="reference"]
+        item_block_ids={row["block_id"] for row in rows}
+        semantic_open=any(item_block_ids.intersection(report.get("_unresolved_block_ids",[])) or
+            any(item_block_ids.intersection({card.get("block_id")} if card.get("block_id") else set())
+                for card in report.get("_cards",[])) for report in semantic_reports)
+        item_requirement_ids={row["requirement_id"] for row in rows}
+        reference_open=any(any(card.get("status") not in {"resolved","closed"} and
+            (item_block_ids.intersection(card.get("block_ids",[])) or
+             item_requirement_ids.intersection(card.get("affected_requirement_ids",[])))
+            for card in report.get("_cards",[])) for report in reference_reports)
+        card_ids=[_sha({"kind":report["_check_kind"],"card":card})[:24] for report in related for card in report.get("_cards",[])
+            if item_block_ids.intersection(card.get("block_ids",[card.get("block_id")] if card.get("block_id") else [])) or
+               item_requirement_ids.intersection(card.get("affected_requirement_ids",[]))]
+        entry = {"stable_id":stable_id,"package_version":version,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,
+            "source_identity":source_id,"review_status":"pending","status":"draft",
+            "professional_review_status":"pending","machine_pass_is_professional_approval":False,
+            "unresolved_requirements":[row["requirement_id"] for row in rows if row["applicability"] == "unknown" or row["source_status"] != "ready_for_draft"],
+            "semantic_status":"not_executed" if not semantic_reports else ("open" if semantic_open else "checked_pending_professional_review"),
+            "reference_status":"not_executed" if not reference_reports else ("open" if reference_open else "checked_pending_professional_review"),
+            "open_card_ids":card_ids,
+            "input_kind":input_kind,"execution_kind":execution_kind,
+            "source_execution_kind":sorted(source_execution_kinds),
+            "sampling_execution_kind":sorted(sampling_execution_kinds),
+            "optional_execution_kind":sorted(optional_execution_kinds),
+            "model_execution_kind":sorted(model_execution_kinds),
+            "evidence_kind":sorted(evidence_kinds)}
+        packages.append(entry)
+        identity_entries.append({"stable_id":stable_id,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,"package_version":version})
+        note_path=f"staging/packages/{stable_id}/{version}.md"
+        lines=[_frontmatter({"esa_doc_kind":"audit_package_draft","esa_job_id":manifest["job_id"],
+            "esa_standard_id":manifest["standard_id"],"esa_edition":manifest["edition"],
+            "esa_source_sha256":manifest["source_sha256"],"esa_package_id":stable_id,
+            "esa_package_version":version,"esa_review_status":"pending","status":"draft",
+            "tags":["esa/audit-package","esa/draft"]}), f"# {topic}", "",
+            "> Draft for professional review. Machine checks do not constitute professional sign-off.", ""]
+        for row in sorted(rows,key=lambda r:r["requirement_id"]):
+            source_ref=row["source_spans"][0]
+            source_block=block_map.get(source_ref["block_id"],{})
+            page=source_block.get("source",{}).get("pdf_page")
+            lines.extend([f"## {row['requirement_id']}", "", row["summary"], "",
+                f"Applicability: `{row['applicability']}` · Risk: `{row['risk_tier']}` · Source status: `{row['source_status']}`", "",
+                f"Source: [page {page}](../../source-index.md#page-{page}) · `{source_ref['block_id']}:{source_ref['start']}-{source_ref['end']}`", "",
+                "Source spans:", ""])
+            for span in row["source_spans"]:
+                lines.append(f"- `{span['block_id']}:{span['start']}-{span['end']}` — {span['quote']}")
+                source_page=block_map.get(span["block_id"],{}).get("source",{}).get("pdf_page")
+                if source_page in page_images:
+                    lines.extend(["",f"![[../../{page_images[source_page]}]]"])
+            lines.append("")
+            for field in row["fields"]:
+                lines.append(f"- **{field['name']}**: {field.get('value','(待补)')}")
+        files[note_path]="\n".join(lines).encode("utf-8")
+    files["staging/index.md"] = ("# Audit packages\n\n" + "\n".join(
+        f"- [[packages/{item['stable_id']}/{item['package_version']}.md|{item['topic']}]] — `{item['stable_id']}` / `{item['package_version']}` · draft / pending"
+        for item in packages) + "\n").encode("utf-8")
+    base={"filters":{"and":["file.inFolder(\"staging/packages\")",'file.ext == "md"',
+            'esa_doc_kind == "audit_package_draft"',f'esa_job_id == "{manifest["job_id"]}"',
+            f'esa_standard_id == "{manifest["standard_id"]}"']},
+        "views":[{"name":"审核包总览","type":"table","order":["file.name","esa_package_id","esa_package_version","esa_review_status","esa_standard_id","esa_edition"]},
+                 {"name":"待复核","type":"table","filters":{"and":['esa_review_status == "pending"']},"order":["file.name","esa_package_id","esa_package_version"]}]}
+    files["staging/packages.base"]=(json.dumps(base,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
+    sampling_material=sampling["output_paths"]["review-material.md"].read_bytes()
+    files["staging/sampling-review.md"]=sampling_material
+    staged_cards=[]
+    for report_doc in optional_reports:
+        kind=report_doc["_check_kind"]
+        for card in report_doc.get("_cards",[]):
+            card_id=_sha({"kind":kind,"card":card})[:24]
+            card_path=f"staging/cards/{kind}/{card_id}.md"
+            card_title=str(card.get("title") or card.get("category") or f"{kind} review card")
+            files[card_path]=(f"# {card_title}\n\n> Open review evidence; this card does not grant professional approval.\n\n```json\n"
+                +json.dumps(card,ensure_ascii=False,sort_keys=True,indent=2)+"\n```\n").encode("utf-8")
+            staged_cards.append({"card_id":card_id,"kind":kind,"path":card_path,"sha256":hashlib.sha256(files[card_path]).hexdigest()})
+    conflict_lines=["# Open issues and conflict queue", ""]
+    for package in packages:
+        for req_id in package["unresolved_requirements"]:
+            conflict_lines.append(f"- `{package['stable_id']}` `{req_id}`: applicability or source scope remains unresolved; professional review required.")
+        if package["semantic_status"]=="open":
+            conflict_lines.append(f"- `{package['stable_id']}`: semantic review has unresolved items; professional review required.")
+        if package["reference_status"]=="open":
+            conflict_lines.append(f"- `{package['stable_id']}`: source references remain unresolved; professional review required.")
+    for conflict in conflicts:
+        conflict_lines.append(f"- Identity conflict `{conflict['identity']}`: `{conflict['reason']}`; competing content hashes are `{', '.join(conflict['content_hashes'])}`. No note was created.")
+    for report_doc in optional_reports:
+        for card in report_doc.get("_cards",[]):
+            conflict_lines.append(f"- Optional semantic review card: `{card.get('card_id','unidentified')}` — remains open until resolved.")
+    if len(conflict_lines)>2:
+        files["staging/conflicts.md"]=("\n".join(conflict_lines)+"\n").encode("utf-8")
+    report={"schema_version":"1.0", "job_id":manifest["job_id"], **source_id, "status":"draft_pending_review", "input_kind":input_kind,
+        "execution_kind":execution_kind,"test_only":test_only,"packages":packages,
+        "attachments":attachments,
+        "cards":staged_cards,"sampling_material":{"path":"staging/sampling-review.md","sha256":hashlib.sha256(sampling_material).hexdigest()},
+        "provenance":{"source_execution_kind":sorted(source_execution_kinds),
+            "sampling_execution_kind":sorted(sampling_execution_kinds),
+            "optional_execution_kind":sorted(optional_execution_kinds),
+            "model_execution_kind":sorted(model_execution_kinds),"evidence_kind":sorted(evidence_kinds)},
+        "optional_checks":{"semantic":"not_executed" if not any(r.get("_check_kind")=="semantic" for r in optional_reports) else "pending_review",
+                            "reference":"not_executed" if not any(r.get("_check_kind")=="reference" for r in optional_reports) else "pending_review"},"professional_approval":False,
+        "notes_created":len(packages),"unresolved_count":sum(len(p["unresolved_requirements"]) for p in packages)}
+    identity_map={"schema_version":"1.0","source_identity":source_id,"packages":identity_entries,
+        "conflicts":conflicts,"input_kind":input_kind,"execution_kind":execution_kind,"test_only":test_only}
+    try: validate_workflow_document(report,"audit_bundle_manifest")
+    except WorkflowError as error:
+        cause=error.__cause__
+        path="_".join(str(item) for item in getattr(cause,"path",[]))
+        raise WorkflowError("bundle_manifest_schema_invalid"+("_"+path if path else ""),"Generated bundle manifest violates its schema.") from error
+    try: validate_workflow_document(identity_map,"audit_bundle_identity_map")
+    except WorkflowError as error: raise WorkflowError("identity_map_schema_invalid","Generated identity map violates its schema.") from error
+    return report,identity_map,files
+
+
+def _page_image_attachments(job: dict[str,Any], article_stage: dict[str,Any], requirements: list[dict[str,Any]],
+                            source_blocks:dict[str,dict[str,Any]]|None=None) -> tuple[dict[int,str],list[dict[str,str]],dict[str,bytes]]:
+    roles={item["role"]:item["path"] for item in article_stage["manifest"]["inputs"]}
+    candidate_path=resolve_local_path(roles["candidate_stage_manifest"],require_exists=True)
+    from source_contract import validate_stage
+    candidate_stage=validate_stage(candidate_path)
+    candidate=load_json(candidate_stage["output_paths"]["candidates.json"])
+    blocks={row["block_id"]:row for row in candidate.get("blocks",[]) if isinstance(row,dict)}
+    blocks.update(source_blocks or {})
+    needed={blocks[span["block_id"]]["source"]["pdf_page"] for loaded in requirements
+        for row in loaded["requirements"]["requirements"] for span in row["source_spans"]
+        if span["block_id"] in blocks and blocks[span["block_id"]].get("source",{}).get("pdf_page")}
+    stage_root=Path(candidate_path).parent.resolve(strict=True)
+    page_images:dict[int,str]={}; attachments:list[dict[str,str]]=[]; files:dict[str,bytes]={}
+    for page in candidate.get("pages",[]):
+        page_no=page.get("pdf_page")
+        image_rel=page.get("image_path")
+        if page_no not in needed or not image_rel: continue
+        relative=Path(image_rel)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise WorkflowError("unsafe_attachment_path","Page-image paths must be relative to the bound candidate stage.")
+        image=resolve_local_path(str(stage_root/relative),require_exists=True)
+        source_parts=[stage_root.joinpath(*relative.parts[:index]) for index in range(1,len(relative.parts)+1)]
+        if any(is_link_or_reparse(part) for part in source_parts) or is_link_or_reparse(image) or not is_within(image,stage_root) or not image.is_file():
+            raise WorkflowError("unsafe_attachment_path","A page image escaped the candidate stage or uses a reparse path.")
+        digest=hash_file(image)
+        if digest!=page.get("image_sha256"):
+            raise WorkflowError("attachment_hash_mismatch","A source page image differs from its declared hash.")
+        suffix=image.suffix.lower()
+        if suffix not in {".png",".jpg",".jpeg",".webp"}:
+            raise WorkflowError("attachment_type_unsupported","Only recognized raster source images can be staged.")
+        output=f"staging/attachments/page-{int(page_no):04d}{suffix}"
+        page_images[int(page_no)]=f"attachments/page-{int(page_no):04d}{suffix}"
+        attachments.append({"path":output,"sha256":digest,"source_path":str(image)})
+        files[output]=image.read_bytes()
+    return page_images,attachments,files
+
+
+def render(request_path: Path) -> int:
+    request=load_workflow_request(request_path,"audit_bundle_request")
+    manifest_path=resolve_local_path(request["manifest_path"],require_exists=True)
+    job=validate_workflow_job(manifest_path)
+    assert_quality_consumable: Callable[..., str] | None
+    resolve_quality_control: Callable[..., dict[str, Any]] | None
+    try:
+        from quality_control import assert_quality_consumable, resolve_quality_control
+    except ImportError:
+        assert_quality_consumable=None
+        resolve_quality_control=None
+        if (job["job_dir"] / "control-events").exists():
+            raise WorkflowError("control_chain_unsupported","A control-event directory exists but the quality-control consumer API is unavailable.")
+    if assert_quality_consumable is not None:
+        try:
+            quality_epoch=assert_quality_consumable(manifest_path,stage_kind="staging")
+        except WorkflowError as gate_error:
+            if gate_error.code!="quality_paused" or resolve_quality_control is None: raise
+            control=resolve_quality_control(manifest_path,stage_kind="staging",purpose="diagnostic_recheck")
+            diagnostic={"schema_version":"1.0","job_id":job["manifest"]["job_id"],
+                "input_identity":job["manifest"]["input_identity"],"stage_id":request["stage_id"],
+                "status":"blocked","code":"quality_paused","quality_epoch":control.get("quality_epoch"),
+                "pause_events":[{"event_id":event.get("event_id"),"stage_kind":event.get("stage_kind"),
+                    "severity":event.get("severity")} for event in control.get("pause_events",[])],
+                "rendered_body_files":[],"professional_approval":False}
+            validate_workflow_document(diagnostic,"audit_bundle_diagnostic_report")
+            outputs={"diagnostic-report.json":canonical_json(diagnostic)}
+            inputs=[{"role":"job_manifest","path":str(manifest_path),"sha256":hash_file(manifest_path)}]
+            record=build_workflow_stage_record(job=job,stage_id=request["stage_id"],stage_type="audit_bundle_blocked",
+                request=request,inputs=inputs,outputs=[{"path":name,"sha256":hashlib.sha256(data).hexdigest()} for name,data in outputs.items()])
+            created=commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job,request["stage_id"]),record=record,output_bytes=outputs)
+            return _say("blocked","quality_paused",["diagnostic-report.json","stage-manifest.json"],"Resolve the quality pause and use a new stage_id after permitted recovery.")
+        if isinstance(quality_epoch,bool) or not isinstance(quality_epoch,(str,int)):
+            raise WorkflowError("control_chain_invalid","The quality-control API returned an invalid epoch.")
+    articles_path=resolve_local_path(request["articles_stage_manifest_path"],require_exists=True)
+    sampling_path=resolve_local_path(request["sampling_stage_manifest_path"],require_exists=True)
+    articles=load_articles_stage(articles_path,allow_controlled_test=request["allow_controlled_test"])
+    sampling=load_sampling_stage(sampling_path,allow_controlled_test=request["allow_controlled_test"])
+    req_paths=[resolve_local_path(item,require_exists=True) for item in request["requirements_stage_manifest_paths"]]
+    requirements=[load_requirements_stage(path,allow_controlled_test=request["allow_controlled_test"]) for path in req_paths]
+    identity=job["manifest"]
+    _identity(articles["report"],identity)
+    _identity(sampling["source_identity"],identity)
+    for loaded in requirements: _identity(loaded["requirements"],identity)
+    if articles["report"]["input_kind"] != sampling["input_kind"] or any(x["requirements"]["input_kind"] != articles["report"]["input_kind"] for x in requirements):
+        raise WorkflowError("upstream_input_kind_mismatch","Required stages have different input_kind values.")
+    # Core typed consumers recompute current source, requirements and sampling evidence.
+    optional_reports=[]
+    if request.get("semantic_stage_manifest_paths"):
+        from semantic_review import load_semantic_stage
+        for raw in request["semantic_stage_manifest_paths"]:
+            sem=load_semantic_stage(resolve_local_path(raw,require_exists=True),allow_controlled_test=request["allow_controlled_test"])
+            _identity(sem["report"],identity); optional_reports.append({**sem["report"],"_check_kind":"semantic","_cards":sem["cards"],"_unresolved_block_ids":sem["unresolved_block_ids"]})
+    if request.get("reference_stage_manifest_paths"):
+        from reference_check import load_reference_stage
+        for raw in request["reference_stage_manifest_paths"]:
+            ref=load_reference_stage(resolve_local_path(raw,require_exists=True),allow_controlled_test=request["allow_controlled_test"])
+            _identity(ref["reference_report"],identity); optional_reports.append({**ref["reference_report"],"_check_kind":"reference","_cards":ref["open_cards"]})
+    article_stage=validate_workflow_stage(articles_path,expected_stage_type="draft_articles",allow_controlled_test=request["allow_controlled_test"])
+    sampling_stage=sampling["stage"]
+    requirement_stages=[loaded["stage"] for loaded in requirements]
+    source_blocks=_requirements_source_blocks(requirements,identity,allow_controlled_test=request["allow_controlled_test"])
+    evidence_hashes=[article_stage["manifest"]["manifest_sha256"],sampling_stage["manifest"]["manifest_sha256"],
+        *[stage["manifest"]["manifest_sha256"] for stage in requirement_stages]]
+    optional_stage_paths=[resolve_local_path(path,require_exists=True) for path in
+        [*request.get("semantic_stage_manifest_paths",[]),*request.get("reference_stage_manifest_paths",[])]]
+    evidence_hashes.extend(hash_file(path) for path in optional_stage_paths)
+    page_images,attachments,image_bytes=_page_image_attachments(job,article_stage,requirements,source_blocks)
+    report,identity_map,output_bytes=_make_packages(job,articles,requirements,sampling,optional_reports,evidence_hashes,page_images,attachments,source_blocks)
+    output_bytes.update(image_bytes)
+    if report["test_only"] and (report["input_kind"]!="synthetic" or not request["allow_controlled_test"]):
+        raise WorkflowError("controlled_test_forbidden","Only explicitly authorized synthetic test evidence may be used.")
+    output_bytes["bundle-request.json"]=canonical_json(request)
+    output_bytes["bundle-manifest.json"]=canonical_json(report)
+    output_bytes["identity-map.json"]=canonical_json(identity_map)
+    inputs=[]
+    for role,path in [("job_manifest",manifest_path),("articles_stage_manifest",articles_path),("sampling_stage_manifest",sampling_path),*[(f"requirements_stage_manifest_{i:04d}",p) for i,p in enumerate(req_paths)]]:
+        inputs.append({"role":role,"path":str(path),"sha256":hash_file(path)})
+    for i,raw in enumerate(request.get("semantic_stage_manifest_paths",[])):
+        path=resolve_local_path(raw,require_exists=True); inputs.append({"role":f"semantic_stage_manifest_{i:04d}","path":str(path),"sha256":hash_file(path)})
+    for i,raw in enumerate(request.get("reference_stage_manifest_paths",[])):
+        path=resolve_local_path(raw,require_exists=True); inputs.append({"role":f"reference_stage_manifest_{i:04d}","path":str(path),"sha256":hash_file(path)})
+    output_records=[{"path":name,"sha256":hashlib.sha256(data).hexdigest()} for name,data in sorted(output_bytes.items())]
+    stage_dir=resolve_workflow_stage_directory(job,request["stage_id"])
+    record=build_workflow_stage_record(job=job,stage_id=request["stage_id"],stage_type="audit_bundle",request=request,inputs=inputs,outputs=output_records)
+    created=commit_workflow_stage(stage_dir=stage_dir,record=record,output_bytes=output_bytes)
+    return _say("complete","built" if created else "idempotent",[*output_bytes,"stage-manifest.json"])
+
+
+def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
+    """Revalidate every bound source stage and recompute all staged note bytes."""
+    stage_path=resolve_local_path(str(stage_manifest_path),require_exists=True)
+    manifest_path=resolve_local_path(str(stage_path.parent.parent.parent/"manifest.json"),require_exists=True)
+    try:
+        from quality_control import assert_quality_consumable
+    except ImportError:
+        if (manifest_path.parent/"control-events").exists():
+            raise WorkflowError("control_chain_unsupported","A control-event directory exists but the quality-control consumer API is unavailable.")
+    else:
+        assert_quality_consumable(manifest_path,stage_kind="staging")
+    stage=validate_workflow_stage(stage_path,expected_stage_type="audit_bundle",allow_controlled_test=allow_controlled_test)
+    paths=stage["output_paths"]
+    request=load_workflow_request(paths["bundle-request.json"],"audit_bundle_request")
+    if hashlib.sha256(canonical_json(request)).hexdigest()!=stage["manifest"]["request_sha256"]:
+        raise WorkflowError("bundle_request_mismatch","Saved bundle request differs from its committed request hash.")
+    requested_manifest=resolve_local_path(request["manifest_path"],require_exists=True)
+    job=stage["job"]
+    if (requested_manifest!=job["manifest_path"] or request["stage_id"]!=stage["manifest"]["stage_id"] or
+        any(stage["manifest"].get(key)!=job["manifest"].get(key) for key in
+            ("job_id","input_identity","standard_id","edition","source_sha256"))):
+        raise WorkflowError("bundle_request_job_mismatch","Saved request does not bind the exact registered job and stage identity.")
+    manifest_path=job["manifest_path"]
+    expected_inputs={"job_manifest":manifest_path,
+        "articles_stage_manifest":resolve_local_path(request["articles_stage_manifest_path"],require_exists=True),
+        "sampling_stage_manifest":resolve_local_path(request["sampling_stage_manifest_path"],require_exists=True)}
+    expected_inputs.update({f"requirements_stage_manifest_{i:04d}":resolve_local_path(raw,require_exists=True)
+        for i,raw in enumerate(request["requirements_stage_manifest_paths"])})
+    expected_inputs.update({f"semantic_stage_manifest_{i:04d}":resolve_local_path(raw,require_exists=True)
+        for i,raw in enumerate(request.get("semantic_stage_manifest_paths",[]))})
+    expected_inputs.update({f"reference_stage_manifest_{i:04d}":resolve_local_path(raw,require_exists=True)
+        for i,raw in enumerate(request.get("reference_stage_manifest_paths",[]))})
+    actual_inputs={item["role"]:resolve_local_path(item["path"],require_exists=True) for item in stage["manifest"]["inputs"]}
+    if actual_inputs!=expected_inputs:
+        raise WorkflowError("bundle_request_inputs_mismatch","Saved request paths do not exactly match the committed stage input roles and paths.")
+    req=expected_inputs["articles_stage_manifest"]
+    articles=load_articles_stage(req,allow_controlled_test=allow_controlled_test)
+    sampling=load_sampling_stage(resolve_local_path(request["sampling_stage_manifest_path"],require_exists=True),allow_controlled_test=allow_controlled_test)
+    requirements=[load_requirements_stage(resolve_local_path(raw,require_exists=True),allow_controlled_test=allow_controlled_test)
+                  for raw in request["requirements_stage_manifest_paths"]]
+    _identity(articles["report"],job["manifest"])
+    _identity(sampling["source_identity"],job["manifest"])
+    for loaded in requirements: _identity(loaded["requirements"],job["manifest"])
+    optional=[]
+    for raw in request.get("semantic_stage_manifest_paths",[]):
+        from semantic_review import load_semantic_stage
+        result=load_semantic_stage(resolve_local_path(raw,require_exists=True),allow_controlled_test=allow_controlled_test)
+        optional.append({**result["report"],"_check_kind":"semantic","_cards":result["cards"],"_unresolved_block_ids":result["unresolved_block_ids"]})
+    for raw in request.get("reference_stage_manifest_paths",[]):
+        from reference_check import load_reference_stage
+        result=load_reference_stage(resolve_local_path(raw,require_exists=True),allow_controlled_test=allow_controlled_test)
+        optional.append({**result["reference_report"],"_check_kind":"reference","_cards":result["open_cards"]})
+    for report in optional:
+        if report.get("input_kind") != articles["report"]["input_kind"]:
+            raise WorkflowError("upstream_input_kind_mismatch","Optional evidence no longer shares the committed input kind.")
+        _identity(report,job["manifest"])
+    if any(item["requirements"]["input_kind"]!=articles["report"]["input_kind"] for item in requirements) or sampling["input_kind"]!=articles["report"]["input_kind"]:
+        raise WorkflowError("upstream_input_kind_mismatch","Bundle dependencies no longer share the committed input kind.")
+    article_meta=validate_workflow_stage(req,expected_stage_type="draft_articles",allow_controlled_test=allow_controlled_test)
+    sample_meta=sampling["stage"]
+    requirement_meta=[item["stage"] for item in requirements]
+    source_blocks=_requirements_source_blocks(requirements,job["manifest"],allow_controlled_test=allow_controlled_test)
+    evidence=[article_meta["manifest"]["manifest_sha256"],sample_meta["manifest"]["manifest_sha256"],
+        *[item["manifest"]["manifest_sha256"] for item in requirement_meta]]
+    evidence.extend(hash_file(resolve_local_path(raw,require_exists=True)) for raw in
+        [*request.get("semantic_stage_manifest_paths",[]),*request.get("reference_stage_manifest_paths",[])])
+    page_images,attachments,image_bytes=_page_image_attachments(job,article_meta,requirements,source_blocks)
+    report,identity,expected=_make_packages(job,articles,requirements,sampling,optional,evidence,page_images,attachments,source_blocks)
+    expected.update(image_bytes)
+    expected["bundle-request.json"]=canonical_json(request)
+    expected["bundle-manifest.json"]=canonical_json(report)
+    expected["identity-map.json"]=canonical_json(identity)
+    if set(expected)!=set(paths) or any(paths[name].read_bytes()!=data for name,data in expected.items()):
+        raise WorkflowError("bundle_recomputation_mismatch","Bundle manifest, identity map, note, Bases or link output differs from current dependency recomputation.")
+    if report["test_only"] and (report["input_kind"]!="synthetic" or not allow_controlled_test):
+        raise WorkflowError("controlled_test_forbidden","A consumer must independently authorize synthetic test-only bundles.")
+    return {"stage":stage,"bundle":report,"identity_map":identity,"files":paths,
+        "input_kind":report["input_kind"],"execution_kind":report["execution_kind"],
+        "test_only":report["test_only"],"provenance":report["provenance"]}
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_utf8_output()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    render_cmd = sub.add_parser("render")
+    render_cmd.add_argument("--request", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        request=resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd()/args.request),require_exists=True)
+        return render(request)
+    except WorkflowError as error:
+        if error.code in {"control_chain_invalid","control_chain_unsupported","controlled_test_forbidden"}:
+            return _say("blocked",error.code,message="Resolve quality control or evidence blockers before staging.")
+        return _say("conflict" if "conflict" in error.code or "mismatch" in error.code or "duplicate" in error.code else "rejected",error.code)
+    except ContractError as error:
+        return _say("rejected",error.code)
+    except (OSError,ValueError,KeyError,TypeError):
+        return _say("rejected","filesystem_or_manifest_error")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
