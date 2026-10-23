@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ESA workflow orchestration request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "job_root", "policy_path", "cache_mode", "nodes"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "run_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "job_root": {"type": "string", "minLength": 1},
+    "policy_path": {"type": "string", "minLength": 1},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "cache_mode": {"const": "off"},
+    "nodes": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["node_id", "command_kind", "depends_on", "request", "input_refs"],
+        "properties": {
+          "node_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+          "command_kind": {"enum": [
+            "register_pdf", "source_text", "source_ocr", "source_review", "source_advance", "source_advance_validate",
+            "translation_export", "translation_import", "requirements_export", "requirements_import", "articles_build",
+            "semantic_export", "semantic_import", "sampling_plan", "reference_check", "audit_bundle_render",
+            "historical_import", "activity_record", "activity_report", "quality_record", "quality_status", "quality_recheck", "quality_resume",
+            "review_vault_plan", "review_vault_apply", "review_vault_verify", "review_vault_rollback",
+            "package_review_submit", "package_review_status", "workflow_cache_inspect", "review_impact_compare",
+            "goldset_export", "goldset_freeze", "goldset_evaluate"
+          ]},
+          "depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "request": {"type": "object"},
+          "input_refs": {
+            "type": "array", "uniqueItems": true,
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["target_field", "node_id", "output_name"],
+              "properties": {
+              "target_field": {"type": "string", "pattern": "^/[A-Za-z][A-Za-z0-9_]*(/[0-9]+)?$"},
+                "node_id": {"type": "string", "minLength": 1},
+                "output_name": {"type": "string", "minLength": 1}
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
