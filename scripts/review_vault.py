@@ -708,6 +708,9 @@ def _load_transaction(ctx: dict[str, Any]) -> tuple[dict[str, Any], Path]:
 
 def verify(request: dict[str, Any], request_path: Path) -> int:
     ctx = _load_context("verify", request, request_path)
+    existing = _existing_verify_stage(ctx)
+    if existing is not None:
+        return existing
     transaction, transaction_path = _load_transaction(ctx)
     if transaction["state"] != "committed":
         raise ReviewVaultError("blocked", "transaction_not_committed", "Only a committed apply transaction can be verified.",
@@ -752,6 +755,38 @@ def verify(request: dict[str, Any], request_path: Path) -> int:
                      user_materials=materials)
     outputs = _commit_report(ctx, "verify", report, extra_inputs={"transaction_manifest": transaction_path})
     return _say(status, code, outputs, next_steps)
+
+
+def _existing_verify_stage(ctx: dict[str, Any]) -> int | None:
+    stage_dir = resolve_workflow_stage_directory(ctx["job"], ctx["request"]["stage_id"])
+    if not stage_dir.exists():
+        return None
+    if is_link_or_reparse(stage_dir) or not stage_dir.is_dir() or not is_within(stage_dir.resolve(), ctx["job_dir"]):
+        raise ReviewVaultError("conflict", "stage_incomplete", "The requested verify stage path exists but is unsafe or incomplete.",
+                               "Preserve the stage directory and use a new stage_id after inspection.")
+    stage_path = stage_dir / "stage-manifest.json"
+    if not stage_path.is_file() or is_link_or_reparse(stage_path):
+        raise ReviewVaultError("conflict", "stage_incomplete", "The requested verify stage has no valid committed manifest.",
+                               "Preserve the partial stage and use a new stage_id after inspection.")
+    try:
+        stage = validate_workflow_stage(stage_path, expected_stage_type="review_vault_verify",
+            allow_controlled_test=ctx["request"]["allow_controlled_test"])
+    except WorkflowError as error:
+        raise ReviewVaultError("conflict", "stage_incomplete", "The existing verify stage is not a valid committed stage.",
+                               "Preserve the stage and use a new stage_id after inspection.") from error
+    expected_hash = hashlib.sha256(canonical_json(ctx["request"])).hexdigest()
+    if stage["manifest"].get("request_sha256") != expected_hash:
+        raise ReviewVaultError("conflict", "stage_request_conflict", "The stage_id is already bound to a different verify request.",
+                               "Use a new stage_id for a different request.")
+    try:
+        loaded = load_review_vault_verify_stage(stage_path,
+            allow_controlled_test=ctx["request"]["allow_controlled_test"])
+    except WorkflowError as error:
+        raise ReviewVaultError("conflict", "stage_incomplete", "The existing verify stage cannot be safely replayed.",
+                               "Preserve the stage and create a new stage_id after inspection.") from error
+    names = [item["path"] for item in stage["manifest"]["outputs"]]
+    report = loaded["report"]
+    return _say(report["status"], report["code"], [*names, "stage-manifest.json"], report["next_steps"])
 
 
 def load_review_vault_verify_stage(stage_manifest_path: str | Path, *,
@@ -919,6 +954,10 @@ def main(argv: list[str] | None = None) -> int:
     except ReviewVaultError as error:
         return _say(error.status, error.code, [], [error.next_step])
     except WorkflowError as error:
+        if error.code in {"quality_paused", "control_chain_invalid", "control_chain_unsupported"}:
+            return _say("blocked", error.code, [], ["Resolve the quality-control gate and retry with a new stage_id."])
+        if error.code in {"stage_conflict", "stage_input_changed", "stale", "stage_registration_mismatch"}:
+            return _say("conflict", error.code, [], ["Preserve the existing stage and revalidate its current inputs before retrying."])
         return _say("rejected", error.code, [], ["Correct the request fields and retry."])
     except ContractError as error:
         return _say("rejected", error.code, [], ["Correct the request paths and fields, then retry."])

@@ -114,11 +114,14 @@ class ReviewVaultCliTests(unittest.TestCase):
         }), encoding="utf-8")
         return request
 
-    def controlled_invoke(self, command: str, request: Path, review_root: Path) -> tuple[int, dict]:
+    def controlled_invoke(self, command: str, request: Path, review_root: Path, *,
+                          fail_cli: bool = False, bundle_error: Exception | None = None) -> tuple[int, dict]:
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
         import review_vault
         def fake_cli(args, **kwargs):
+            if fail_cli:
+                raise AssertionError("CLI must not be called during immutable stage replay or blocked gate.")
             if args[-1] == "help":
                 return types.SimpleNamespace(returncode=0, stdout="read vault info", stderr="")
             if args[-1] == "info":
@@ -127,7 +130,9 @@ class ReviewVaultCliTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=0, stdout=(review_root / Path(*relative.split("/"))).read_bytes(), stderr=b"")
 
         stdout = io.StringIO()
-        with patch.object(review_vault.subprocess, "run", side_effect=fake_cli), contextlib.redirect_stdout(stdout):
+        with patch.object(review_vault.subprocess, "run", side_effect=fake_cli), \
+                patch.object(review_vault, "load_bundle_stage", side_effect=bundle_error) if bundle_error else contextlib.nullcontext(), \
+                contextlib.redirect_stdout(stdout):
             exit_code = review_vault.main([command, "--request", str(request)])
         return exit_code, json.loads(stdout.getvalue())
 
@@ -272,7 +277,19 @@ class ReviewVaultCliTests(unittest.TestCase):
             verify_request.write_text(json.dumps(value), encoding="utf-8")
             code, verified = self.controlled_invoke("verify", verify_request, review_root)
             self.assertEqual((code, verified["status"]), (0, "complete"))
-            report = json.loads((manifest.parent / "workflow-stages" / "review-verify" / "verify-report.json").read_text(encoding="utf-8"))
+            report_path = manifest.parent / "workflow-stages" / "review-verify" / "verify-report.json"
+            original_report_bytes = report_path.read_bytes()
+            report = json.loads(original_report_bytes)
+            code, replay = self.controlled_invoke("verify", verify_request, review_root, fail_cli=True)
+            self.assertEqual((code, replay["status"], replay["code"]), (0, "complete", "verify_complete"))
+            self.assertEqual(report_path.read_bytes(), original_report_bytes)
+            changed_request = json.loads(verify_request.read_text(encoding="utf-8"))
+            changed_request["decision_relative_paths"] = ["review/another-decision.json"]
+            other_request = root / "other-verify-request.json"
+            other_request.write_text(json.dumps(changed_request), encoding="utf-8")
+            code, conflict = self.controlled_invoke("verify", other_request, review_root, fail_cli=True)
+            self.assertEqual((code, conflict["status"], conflict["code"]), (4, "conflict", "stage_request_conflict"))
+            self.assertEqual(report_path.read_bytes(), original_report_bytes)
             self.assertEqual(report["user_materials"][0]["file_sha256"], hashlib.sha256(decision.read_bytes()).hexdigest())
             import review_vault
             verify_stage_path = manifest.parent / "workflow-stages" / "review-verify" / "stage-manifest.json"
@@ -283,6 +300,39 @@ class ReviewVaultCliTests(unittest.TestCase):
                 review_vault.load_review_vault_verify_stage(verify_stage_path, allow_controlled_test=True)
             self.assertFalse(any(item["path"].endswith("decision.json") for item in json.loads(
                 (manifest.parent / "workflow-stages" / "review-apply" / "transaction-manifest.json").read_text(encoding="utf-8"))["files"]))
+
+    def test_quality_pause_blocks_apply_and_verify_without_vault_mutation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="tmp_rvpaused_", dir=ROOT / "tests") as temporary:
+            root = Path(temporary)
+            manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
+            from workflow_contract import WorkflowError
+            request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                          stage_id="review-apply", allow_write=True)
+            code, blocked = self.controlled_invoke("apply", request, review_root,
+                bundle_error=WorkflowError("quality_paused", "quality gate is paused"))
+            self.assertEqual((code, blocked["status"], blocked["code"]), (2, "blocked", "quality_paused"))
+            self.assertEqual(list(review_root.iterdir()), [])
+            for error_code in ("stage_conflict", "stage_input_changed", "stale"):
+                code, conflict = self.controlled_invoke("apply", request, review_root,
+                    bundle_error=WorkflowError(error_code, "upstream evidence changed"))
+                self.assertEqual((code, conflict["status"], conflict["code"]), (4, "conflict", error_code))
+                self.assertEqual(list(review_root.iterdir()), [])
+            request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                          stage_id="review-apply-ok", allow_write=True)
+            self.assertEqual(self.controlled_invoke("apply", request, review_root)[0], 0)
+            verify_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
+                                                 stage_id="review-verify")
+            verify_data = json.loads(verify_request.read_text(encoding="utf-8"))
+            verify_data["transaction_stage_manifest_path"] = str(manifest.parent / "workflow-stages" / "review-apply-ok" / "stage-manifest.json")
+            verify_request.write_text(json.dumps(verify_data), encoding="utf-8")
+            before = {path.relative_to(review_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in review_root.rglob("*") if path.is_file()}
+            code, blocked = self.controlled_invoke("verify", verify_request, review_root,
+                bundle_error=WorkflowError("control_chain_invalid", "quality control chain is invalid"))
+            self.assertEqual((code, blocked["status"], blocked["code"]), (2, "blocked", "control_chain_invalid"))
+            after = {path.relative_to(review_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                     for path in review_root.rglob("*") if path.is_file()}
+            self.assertEqual(after, before)
 
     def test_verify_loader_rejects_extra_or_omitted_proofs_and_changed_package_bytes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="tmp_rvproof_", dir=ROOT / "tests") as temporary:
