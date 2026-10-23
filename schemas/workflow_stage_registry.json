@@ -3,6 +3,8 @@
   "workflow_stages": {
     "task_export": ["task.json", "task.md", "task-status.json"],
     "task_import": ["result.json", "import-report.json", "translation-draft.json"],
-    "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"]
+    "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],
+    "requirements_export": ["task.json", "task.md", "task-status.json"],
+    "requirements_import": ["result.json", "import-report.json", "requirements.json", "risk-queue.json", "package-candidates.json", "preview.md"]
   }
 }
