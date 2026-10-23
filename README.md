@@ -25,6 +25,8 @@ Python 标准库支持文本/CSV/DOCX/XLSX和自有 JSON 格式发布文件。�
 - [审查源文覆盖与候选差异](references/source-review.md)：V2.5 #5 的六域清单、页/块定位、差异卡片、风险路由和只读重算入口。
 - [自动放行普通源文至草稿](references/source-advance.md)：V2.5 #6 的机器快照、普通块草稿范围与后续消费重验。
 - [单块翻译任务交接](references/workflow-task.md)：V2.5 #7 的任务导出、执行记录绑定、结果导入和当前来源重验；产物保持草稿及人工未审。
+- [中文与双语草稿](references/draft-articles.md)：V2.5 #8 的源文顺序、译块覆盖、缺块占位和机器词项检查。
+- [要求提取草稿](references/requirements-draft.md)：V2.5 #10 的原文跨度、专业待审队列和包候选；机器提取不代替专业审核。
 - [历史批次状态映射](references/historical-import.md)：V2.5 #20 的批次接受、机器验证、开放问题与专业审签分离，不将聚合计数扩写为逐条人审。
 - [作业登记与预检接口](references/job-preflight.md)：V2.5 独立 CLI、路径策略、登记状态、输出哈希及下游清单校验入口。
 - [活动记录与减负报告](references/activity.md)：人工区间、操作计数、独立成本和证据充分性规则。
