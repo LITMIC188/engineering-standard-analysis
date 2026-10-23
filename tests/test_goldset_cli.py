@@ -579,5 +579,3 @@ class GoldsetCliTests(unittest.TestCase):
             with self.assertRaises(WorkflowError) as caught:
                 load_goldset_stage(evaluation_stage_path, allow_controlled_test=True)
             self.assertEqual(caught.exception.code, "evaluation_span_invalid")
-
-
