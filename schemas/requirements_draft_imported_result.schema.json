@@ -1,1 +1,24 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["schema_version","task_id","attempt_id","task_stage_manifest_path","result","trace_refs"],"properties":{"schema_version":{"const":"1.0"},"task_id":{"type":"string"},"attempt_id":{"type":"string"},"task_stage_manifest_path":{"type":"string"},"result":{"type":"object"},"trace_refs":{"type":"array","items":{"type":"object"}}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "task_id", "attempt_id", "task_stage_manifest_path", "import_request", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "test_only", "evidence_kind", "result", "trace_refs"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "task_id": {"type": "string", "minLength": 1},
+    "attempt_id": {"type": "string", "minLength": 1}, "task_stage_manifest_path": {"type": "string", "minLength": 1},
+    "import_request": {"type": "object", "additionalProperties": false,
+      "required": ["schema_version", "manifest_path", "stage_id", "task_stage_manifest_path", "result_path", "attempt_id", "allow_controlled_test"],
+      "properties": {"schema_version": {"const": "1.0"}, "manifest_path": {"type": "string", "minLength": 1},
+        "stage_id": {"type": "string", "minLength": 1}, "task_stage_manifest_path": {"type": "string", "minLength": 1},
+        "result_path": {"type": "string", "minLength": 1}, "attempt_id": {"type": "string", "minLength": 1},
+        "allow_controlled_test": {"type": "boolean"}}},
+    "input_kind": {"enum": ["synthetic", "user_provided"]}, "execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "source_execution_kind": {"enum": ["actual_local", "controlled_test"]}, "model_execution_kind": {"enum": ["codex_task", "controlled_test"]},
+    "test_only": {"type": "boolean"}, "evidence_kind": {"enum": ["actual", "test_only"]},
+    "result": {"type": "object"},
+    "trace_refs": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["kind", "path", "sha256"], "properties": {
+        "kind": {"const": "codex_task_trace"}, "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }}}
+  }
+}

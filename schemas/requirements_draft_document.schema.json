@@ -1,1 +1,49 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":false,"required":["schema_version","job_id","input_identity","standard_id","edition","source_sha256","task_id","source_mode","pass_eligible","requirements"],"properties":{"schema_version":{"const":"1.0"},"job_id":{"type":"string"},"input_identity":{"type":"string"},"standard_id":{"type":"string"},"edition":{"type":"string"},"source_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"task_id":{"type":"string"},"source_mode":{"enum":["ready","pending_review"]},"pass_eligible":{"type":"boolean"},"requirements":{"type":"array","items":{"type":"object"}}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "task_id", "source_mode", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "test_only", "evidence_kind", "pass_eligible", "requirements"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "minLength": 1}, "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "task_id": {"type": "string", "minLength": 1}, "source_mode": {"enum": ["ready", "pending_review"]},
+    "input_kind": {"enum": ["synthetic", "user_provided"]}, "execution_kind": {"enum": ["actual_local", "controlled_test"]},
+    "source_execution_kind": {"enum": ["actual_local", "controlled_test"]}, "model_execution_kind": {"enum": ["codex_task", "controlled_test"]},
+    "test_only": {"type": "boolean"}, "evidence_kind": {"enum": ["actual", "test_only"]},
+    "pass_eligible": {"type": "boolean"},
+    "requirements": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/requirement"}}
+  },
+  "$defs": {
+    "span": {
+      "type": "object", "additionalProperties": false, "required": ["block_id", "start", "end", "quote"],
+      "properties": {"block_id": {"type": "string", "minLength": 1}, "start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 1}, "quote": {"type": "string", "minLength": 1}}
+    },
+    "spans": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/span"}},
+    "field": {
+      "type": "object", "additionalProperties": false, "required": ["name", "source_spans"],
+      "properties": {"name": {"type": "string", "minLength": 1}, "value": {"type": "string"}, "source_spans": {"$ref": "#/$defs/spans"}}
+    },
+    "condition_or_exception": {
+      "type": "object", "additionalProperties": false, "required": ["source_spans"],
+      "properties": {"summary": {"type": "string", "minLength": 1}, "text": {"type": "string", "minLength": 1}, "source_spans": {"$ref": "#/$defs/spans"}}
+    },
+    "requirement": {
+      "type": "object", "additionalProperties": false,
+      "required": ["block_id", "source_spans", "summary", "requirement_level", "applicability", "fields", "risk_tier", "rationale", "topic_id", "requirement_id", "task_id", "human_reviewed", "source_status"],
+      "properties": {
+        "block_id": {"type": "string", "minLength": 1}, "source_spans": {"$ref": "#/$defs/spans"},
+        "summary": {"type": "string", "minLength": 1},
+        "requirement_level": {"enum": ["mandatory", "recommended", "permitted", "informative", "unknown"]},
+        "applicability": {"enum": ["applicable", "conditional", "not_applicable", "unknown"]},
+        "fields": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/field"}},
+        "conditions": {"type": "array", "items": {"$ref": "#/$defs/condition_or_exception"}},
+        "exceptions": {"type": "array", "items": {"$ref": "#/$defs/condition_or_exception"}},
+        "risk_tier": {"enum": ["ordinary", "engineering", "safety_critical", "unknown"]},
+        "rationale": {"type": "string", "minLength": 1}, "topic_id": {"type": "string", "minLength": 1},
+        "test_item_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "requirement_id": {"type": "string", "pattern": "^REQ-[0-9a-f]{24}$"}, "task_id": {"type": "string", "minLength": 1},
+        "human_reviewed": {"const": false}, "source_status": {"enum": ["ready_for_draft", "source_pending_review"]}
+      }
+    }
+  }
+}

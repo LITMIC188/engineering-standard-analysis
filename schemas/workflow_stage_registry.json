@@ -2,6 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "workflow_stages": {
     "reference_check": ["reference-report.json", "cards.json"],
+    "semantic_export": ["task.json", "task.md", "task-status.json"],
+    "semantic_import": ["result.json", "import-report.json", "semantic-report.json", "cards.json", "preview.md"],
     "task_export": ["task.json", "task.md", "task-status.json"],
     "task_import": ["result.json", "import-report.json", "translation-draft.json"],
     "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],

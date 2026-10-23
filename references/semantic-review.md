@@ -1,0 +1,9 @@
+# Semantic review
+
+`semantic_review.py export --request request.json` exports an independent review task from a committed `draft_articles` stage. The request names the article stage, exact review block IDs, optional explicit context block IDs, task ID, expected producer, and controlled-test authorization. Export recomputes the articles stage and includes only source text, translation text, source locator, and explicitly selected context; it excludes article explanations and gold answers.
+
+The reviewer returns `result.blocks` with exactly one entry per exported block. Each entry has `block_id`, `status` (`checked` or `unresolved`), and `findings`. Finding categories are obligation, negation, condition, exception, and terminology. Each finding carries exact `source_span` and `translation_span` objects with zero-based Unicode code-point `start`, `end`, and verbatim `quote`, a rationale, and references to the result's bound execution evidence. A missing translation, missing block, empty result, malformed span, or unbound execution evidence cannot become a checked clean result.
+
+`semantic_review.py import --request request.json` revalidates current articles, task dependencies, producer, result scope, and the shared local task trace. It writes `semantic-report.json`, `cards.json`, `preview.md`, `result.json`, and `import-report.json`. Duplicate findings merge only when category, exact source and translation spans, and normalized rationale match; cards retain task, entry, and evidence references. Reports are machine review leads and never professional approval. Synthetic or controlled evidence remains `test_only`.
+
+Downstream callers use `load_semantic_stage(path, allow_controlled_test=...)`; it returns `report`, `cards`, `unresolved_block_ids`, `test_only`, `execution_kind`, `evidence_kind`, and `output_paths`.
