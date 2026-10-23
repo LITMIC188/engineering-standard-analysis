@@ -124,6 +124,11 @@ def _semantic_stage(request_path: str, job: dict[str, Any], allow_controlled_tes
     loaded["input_kind"] = loaded.get("input_kind", report.get("input_kind"))
     if loaded["input_kind"] not in {"synthetic", "user_provided"}:
         raise WorkflowError("sampling_evidence_invalid", "Semantic stage does not expose validated input_kind metadata.")
+    producer_kind = loaded.get("execution_kind")
+    if producer_kind not in {"codex_task", "controlled_test"}:
+        raise WorkflowError("sampling_evidence_invalid", "Semantic stage does not expose a supported validated producer kind.")
+    loaded["producer_execution_kind"] = producer_kind
+    loaded["execution_kind"] = "actual_local" if producer_kind == "codex_task" else "controlled_test"
     return loaded
 
 
