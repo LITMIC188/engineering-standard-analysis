@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "workflow_stages": {
+    "task_export": ["task.json", "task.md", "task-status.json"],
+    "task_import": ["result.json", "import-report.json", "translation-draft.json"]
+  }
+}
