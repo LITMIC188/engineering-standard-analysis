@@ -15,6 +15,48 @@ class SemanticReviewCliTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertIn("export",p.stdout); self.assertIn("import",p.stdout)
 
+    def test_export_rejects_articles_from_another_job_manifest(self):
+        from tests.workflow_fixtures import prepare_ready_source
+        from tests.test_draft_articles_cli import DraftArticlesCliTests
+        with tempfile.TemporaryDirectory(prefix="esa-semantic-cross-job-") as tmp:
+            root=Path(tmp); a=root/"a"; b=root/"b"; a.mkdir(); b.mkdir()
+            ma,ca,aa,da=prepare_ready_source(a,source_pages=[["Source A says pressure shall be 5 bar."]])
+            mb,cb,ab,db=prepare_ready_source(b,source_pages=[["Source B says pressure shall be 9 bar."]])
+            block=da["blocks"][0]; ar=a/"articles.json"; ar.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(ma),"stage_id":"articles-a","candidate_stage_manifest_path":str(ca),"source_advance_manifest_path":str(aa),"translation_stage_manifest_paths":[],"expected_block_ids":[block["block_id"]],"allow_controlled_test":True}),encoding="utf-8")
+            DraftArticlesCliTests().invoke(ar,0); article=ma.parent/"workflow-stages"/"articles-a"/"stage-manifest.json"
+            req=b/"wrong-job.json"; req.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(mb),"stage_id":"semantic-wrong-job","articles_stage_manifest_path":str(article),"block_ids":[block["block_id"]],"context_block_ids":[],"task_id":"wrong-job-task","expected_producer":{"model":"fixture-model","effort":"medium","role":"reviewer"},"allow_controlled_test":True}),encoding="utf-8")
+            response=self.invoke("export",req,3); self.assertEqual(response["code"],"semantic_job_mismatch")
+
+    def test_identical_findings_on_distinct_blocks_remain_separate_cards(self):
+        from tests.workflow_fixtures import prepare_ready_source, import_controlled_translation
+        from tests.test_draft_articles_cli import DraftArticlesCliTests
+        from job_contract import canonical_json
+        from workflow_contract import workflow_stage_sha256
+        with tempfile.TemporaryDirectory(prefix="esa-semantic-distinct-blocks-") as tmp:
+            root=Path(tmp); manifest,candidate,advance,data=prepare_ready_source(root,source_pages=[["Pressure shall be 5 bar."],["Pressure shall be 5 bar."]]); blocks=data["blocks"]
+            translations=[import_controlled_translation(root,manifest,candidate,advance,b,"压力必须为 5 bar。",suffix=f"same-{i}") for i,b in enumerate(blocks)]
+            ar=root/"articles.json"; ar.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"articles-two","candidate_stage_manifest_path":str(candidate),"source_advance_manifest_path":str(advance),"translation_stage_manifest_paths":[str(x) for x in translations],"expected_block_ids":[b["block_id"] for b in blocks],"allow_controlled_test":True}),encoding="utf-8")
+            DraftArticlesCliTests().invoke(ar,0); article=manifest.parent/"workflow-stages"/"articles-two"/"stage-manifest.json"
+            export=root/"export.json"; export.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"semantic-two-export","articles_stage_manifest_path":str(article),"block_ids":[b["block_id"] for b in blocks],"context_block_ids":[],"task_id":"semantic-two-task","expected_producer":{"model":"fixture-model","effort":"medium","role":"reviewer"},"allow_controlled_test":True}),encoding="utf-8")
+            self.invoke("export",export,0); taskdir=manifest.parent/"workflow-stages"/"semantic-two-export"; task=json.loads((taskdir/"task.json").read_text(encoding="utf-8"))
+            results=[]
+            for b in task["blocks"]:
+                text=b["original_text"]; trans=b["translation"]
+                f={"category":"obligation","source_span":{"start":0,"end":8,"quote":text[:8]},"translation_span":{"start":0,"end":4,"quote":trans[:4]},"rationale":"shall strength differs","evidence_refs":[{"kind":"block","block_id":b["block_id"]}]}
+                results.append({"block_id":b["block_id"],"status":"checked","findings":[f,{**f,"rationale":"  SHALL strength   differs "}]})
+            result_body={"blocks":results}; tracebase={"task_ref":"codex-agent:two-block-fixture","turn_or_call_id":"call-two","model":"fixture-model","effort":"medium","task_id":task["task_id"],"task_kind":"semantic_review","request_sha256":task["request_sha256"],"result_content_sha256":hashlib.sha256(canonical_json(result_body)).hexdigest(),"evidence_kind":"test_only"}
+            raw=root/"raw.json"; raw.write_bytes(canonical_json(tracebase)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**tracebase,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw),"sha256":hashlib.sha256(raw.read_bytes()).hexdigest()}}
+            tracepath=root/"trace.json"; tracepath.write_bytes(canonical_json(trace)); ref={"kind":"codex_task_trace","path":str(tracepath),"sha256":hashlib.sha256(tracepath.read_bytes()).hexdigest()}; result={"schema_version":"1.0","task_id":task["task_id"],"task_kind":"semantic_review","request_sha256":task["request_sha256"],"input_sha256":task["input_sha256"],"producer":{"execution_kind":"controlled_test","model":"fixture-model","effort":"medium","task_ref":tracebase["task_ref"]},"result":result_body,"evidence_refs":[ref]}
+            resultpath=root/"result.json"; resultpath.write_bytes(canonical_json(result)); imp=root/"import.json"; imp.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"semantic-two-import","task_stage_manifest_path":str(taskdir/"stage-manifest.json"),"result_path":str(resultpath),"attempt_id":"attempt-two","allow_controlled_test":True}),encoding="utf-8")
+            self.invoke("import",imp,0); out=manifest.parent/"workflow-stages"/"semantic-two-import"; carddoc=json.loads((out/"cards.json").read_text(encoding="utf-8")); self.assertEqual({c["block_id"] for c in carddoc["cards"]},{b["block_id"] for b in blocks}); self.assertEqual(len(carddoc["cards"]),2); self.assertTrue(all(len(c["entry_refs"])==1 and len(c["evidence_refs"])==1 for c in carddoc["cards"]))
+            cards_path=out/"cards.json"; altered=json.loads(cards_path.read_text(encoding="utf-8")); altered["cards"][0]["rationale"]="untrusted tampering"; cards_path.write_bytes(canonical_json(altered)); sm=out/"stage-manifest.json"; manifest_value=json.loads(sm.read_text(encoding="utf-8")); next(o for o in manifest_value["outputs"] if o["path"]=="cards.json")["sha256"]=hashlib.sha256(cards_path.read_bytes()).hexdigest(); manifest_value["manifest_sha256"]=workflow_stage_sha256(manifest_value); sm.write_bytes(canonical_json(manifest_value))
+            from semantic_review import load_semantic_stage
+            from workflow_contract import WorkflowError
+            with self.assertRaises(WorkflowError): load_semantic_stage(sm,allow_controlled_test=True)
+            from semantic_review import load_semantic_stage
+            from workflow_contract import WorkflowError
+            with self.assertRaises(WorkflowError): load_semantic_stage(sm,allow_controlled_test=True)
+
     def test_export_import_deduplicates_exact_findings_and_keeps_controlled_evidence_test_only(self):
         from tests.workflow_fixtures import prepare_ready_source, import_controlled_translation
         sys.path.insert(0,str(ROOT/"scripts")); from job_contract import canonical_json
@@ -38,6 +80,9 @@ class SemanticReviewCliTests(unittest.TestCase):
             self.invoke("import",imp,0); out=manifest.parent/"workflow-stages"/"semantic-import"; cards=json.loads((out/"cards.json").read_text(encoding="utf-8")); self.assertEqual(len(cards["cards"]),1); self.assertTrue(cards["test_only"])
             from semantic_review import load_semantic_stage
             loaded=load_semantic_stage(out/"stage-manifest.json",allow_controlled_test=True); self.assertTrue(loaded["test_only"]); self.assertEqual(loaded["unresolved_block_ids"],[])
+            from workflow_contract import workflow_stage_sha256, WorkflowError
+            cards_path=out/"cards.json"; tampered=json.loads(cards_path.read_text(encoding="utf-8")); tampered["cards"][0]["rationale"]="changed but re-signed"; cards_path.write_bytes(canonical_json(tampered)); saved_manifest=out/"stage-manifest.json"; saved_record=json.loads(saved_manifest.read_text(encoding="utf-8")); next(o for o in saved_record["outputs"] if o["path"]=="cards.json")["sha256"]=hashlib.sha256(cards_path.read_bytes()).hexdigest(); saved_record["manifest_sha256"]=workflow_stage_sha256(saved_record); saved_manifest.write_bytes(canonical_json(saved_record))
+            with self.assertRaises(WorkflowError): load_semantic_stage(saved_manifest,allow_controlled_test=True)
             result["evidence_refs"]=[]; no_trace=root/"no-trace.json"; no_trace.write_bytes(canonical_json(result))
             imp2=root/"import-no-trace.json"; imp2.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"semantic-import-no-trace","task_stage_manifest_path":str(taskdir/"stage-manifest.json"),"result_path":str(no_trace),"attempt_id":"a2","allow_controlled_test":True}),encoding="utf-8")
             self.invoke("import",imp2,0); unresolved=manifest.parent/"workflow-stages"/"semantic-import-no-trace"; unresolved_report=json.loads((unresolved/"semantic-report.json").read_text(encoding="utf-8")); self.assertEqual(unresolved_report["blocks"][0]["status"],"unresolved"); self.assertEqual(unresolved_report["execution_evidence_status"],"not_observed")

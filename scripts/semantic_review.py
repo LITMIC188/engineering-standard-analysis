@@ -22,6 +22,7 @@ def _export(path:Path)->int:
     req=load_workflow_request(path,"semantic_review_export_request"); job=validate_workflow_job(Path(req["manifest_path"]))
     artpath=resolve_local_path(req["articles_stage_manifest_path"],require_exists=True)
     articles=load_articles_stage(artpath,allow_controlled_test=req["allow_controlled_test"])
+    _assert_job_identity(job,articles)
     report=articles["report"]; allblocks={b["block_id"]:b for b in articles["blocks"]}; translations=articles["translations"]
     selected=req["block_ids"]; contexts=req["context_block_ids"]
     if not set(selected)<=allblocks.keys() or not set(contexts)<=allblocks.keys() or set(selected)&set(contexts): raise WorkflowError("article_scope_invalid","Selected and context block IDs must exist in the current articles stage and be disjoint.")
@@ -47,11 +48,59 @@ def _export(path:Path)->int:
 def _validate_span(span:Any,text:str)->bool:
     return isinstance(span,dict) and set(span)=={"start","end","quote"} and isinstance(span["start"],int) and not isinstance(span["start"],bool) and isinstance(span["end"],int) and not isinstance(span["end"],bool) and 0<=span["start"]<span["end"]<=len(text) and isinstance(span["quote"],str) and text[span["start"]:span["end"]]==span["quote"]
 def _normalize(s:str)->str: return " ".join(s.casefold().split())
+def _assert_job_identity(job:dict[str,Any],articles:dict[str,Any])->None:
+    report=articles["report"]
+    fields=("job_id","input_identity","standard_id","edition","source_sha256")
+    if any(job["manifest"].get(key)!=report.get(key) for key in fields):
+        raise WorkflowError("semantic_job_mismatch","Articles stage belongs to a different registered job, source, or edition.")
+def _assert_task_identity(task:dict[str,Any],job:dict[str,Any],articles:dict[str,Any])->None:
+    validate_workflow_document(task,"semantic_review_task")
+    fields=("job_id","input_identity","standard_id","edition","source_sha256")
+    if any(task.get(key)!=job["manifest"].get(key) or task.get(key)!=articles["report"].get(key) for key in fields):
+        raise WorkflowError("semantic_job_mismatch","Semantic task, articles, and requested job identity differ.")
+    request_sha=_sha(canonical_json({k:v for k,v in task.items() if k not in {"request_sha256","manifest_path","articles_stage_manifest_path","allow_controlled_test"}}))
+    if request_sha!=task.get("request_sha256"): raise WorkflowError("semantic_task_mismatch","Semantic task request hash does not match its content.")
+def _build_import_outputs(task:dict[str,Any],result:dict[str,Any],attempt_id:str,*,evidence_bound:bool)->dict[str,bytes]:
+    """Purely derive all persisted review artifacts from the validated task and result."""
+    producer=result["producer"]; byid={b["block_id"]:b for b in task["blocks"]}; entries=result["result"]["blocks"]
+    if not isinstance(entries,list) or len(entries)!=len(byid) or {x.get("block_id") for x in entries if isinstance(x,dict)}!=set(byid): raise WorkflowError("semantic_coverage_incomplete","Result must contain exactly one entry for every exported block.")
+    checked=[]; findings=[]
+    for entry in entries:
+        bid=entry["block_id"]; state=entry.get("status"); fs=entry.get("findings")
+        if state not in {"checked","unresolved"} or not isinstance(fs,list): raise WorkflowError("semantic_entry_invalid","Each block requires checked/unresolved and a findings list.")
+        block=byid[bid]; trans=block["translation"]
+        if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
+        good=[]
+        for finding in fs:
+            if not isinstance(finding,dict) or finding.get("category") not in CATEGORIES or not isinstance(finding.get("rationale"),str) or not finding["rationale"].strip() or not isinstance(finding.get("evidence_refs"),list) or not finding["evidence_refs"]: raise WorkflowError("semantic_finding_invalid","Findings need a supported category, rationale, and evidence references.")
+            if not _validate_span(finding.get("source_span"),block["original_text"]) or trans is None or not _validate_span(finding.get("translation_span"),trans): raise WorkflowError("semantic_span_invalid","Source and translation spans must exactly match their Unicode code-point slices.")
+            good.append({"block_id":bid,**finding})
+        if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
+        checked.append({"block_id":bid,"status":state,"finding_count":len(good) if evidence_bound else 0})
+        if evidence_bound: findings.extend(good)
+    unique={}; cards=[]
+    for finding in findings:
+        key=_sha(canonical_json({"block_id":finding["block_id"],"category":finding["category"],"source_span":finding["source_span"],"translation_span":finding["translation_span"],"problem":_normalize(finding["rationale"])}))
+        if key not in unique:
+            card={"card_id":key,"category":finding["category"],"block_id":finding["block_id"],"source_span":finding["source_span"],"translation_span":finding["translation_span"],"rationale":finding["rationale"],"task_refs":[],"entry_refs":[],"evidence_refs":[]}; unique[key]=card; cards.append(card)
+        card=unique[key]; card["task_refs"].append(task["task_id"]); card["entry_refs"].append({"task_id":task["task_id"],"block_id":finding["block_id"]}); card["evidence_refs"].extend(finding["evidence_refs"])
+    for card in cards:
+        card["task_refs"]=list(dict.fromkeys(card["task_refs"]))
+        card["evidence_refs"]=list({_sha(canonical_json(ref)):ref for ref in card["evidence_refs"]}.values())
+        card["entry_refs"]=list({(x["task_id"],x["block_id"]):x for x in card["entry_refs"]}.values())
+    test_only=bool(task["test_only"] or producer["execution_kind"]=="controlled_test"); evidence_kind="test_only" if producer["execution_kind"]=="controlled_test" else "actual"
+    semantic={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],"standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],"task_id":task["task_id"],"attempt_id":attempt_id,"status":"complete" if all(x["status"]=="checked" for x in checked) else "partial","blocks":checked,"findings":findings,"execution_evidence_status":"record_bound_not_authenticated" if evidence_bound else "not_observed","evidence_kind":evidence_kind if evidence_bound else "test_only","execution_kind":producer["execution_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
+    carddoc={"schema_version":"1.0","job_id":task["job_id"],"task_id":task["task_id"],"cards":cards,"unresolved_block_ids":[x["block_id"] for x in checked if x["status"]=="unresolved"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
+    preview="# Semantic review\n\n> Model findings are review leads, not professional approval.\n\n"+"\n".join(f"- {card['category']} — {card['block_id']}: {card['rationale']} (source {card['source_span']['start']}:{card['source_span']['end']}; translation {card['translation_span']['start']}:{card['translation_span']['end']})" for card in cards)+("\n" if cards else "- No findings reported.\n")+"\nUnresolved: "+(", ".join(carddoc["unresolved_block_ids"]) or "none")+"\n"
+    imported={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":attempt_id,"status":semantic["status"],"execution_evidence_status":semantic["execution_evidence_status"],"evidence_kind":semantic["evidence_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
+    validate_workflow_document(semantic,"semantic_report"); validate_workflow_document(carddoc,"semantic_cards"); validate_workflow_document(imported,"semantic_import_report")
+    return {"result.json":canonical_json({"schema_version":"1.0","task_id":task["task_id"],"attempt_id":attempt_id,"result":result}),"import-report.json":canonical_json(imported),"semantic-report.json":canonical_json(semantic),"cards.json":canonical_json(carddoc),"preview.md":preview.encode()}
 def _import(path:Path)->int:
     req=load_workflow_request(path,"semantic_review_import_request"); job=validate_workflow_job(Path(req["manifest_path"]))
     taskstage=validate_workflow_stage(Path(req["task_stage_manifest_path"]),expected_stage_type="semantic_export",allow_controlled_test=req["allow_controlled_test"]); task=load_json(taskstage["output_paths"]["task.json"])
     if task.get("task_kind")!="semantic_review" or task.get("manifest_path")!=str(job["manifest_path"]): raise WorkflowError("task_job_mismatch","Semantic task is not bound to the requested job.")
     current=load_articles_stage(Path(task["articles_stage_manifest_path"]),allow_controlled_test=req["allow_controlled_test"])
+    _assert_job_identity(job,current); _assert_task_identity(task,job,current)
     blocks={b["block_id"]:b for b in current["blocks"]}; trs=current["translations"]
     now=[]
     for bid in task["block_ids"]:
@@ -72,38 +121,7 @@ def _import(path:Path)->int:
     producer=result["producer"]
     if producer["model"]!=task["expected_producer"]["model"] or producer["effort"]!=task["expected_producer"]["effort"]: raise WorkflowError("producer_mismatch","Result producer differs from the requested reviewer.")
     evidence_bound=validate_task_execution(task,result,taskstage)
-    byid={b["block_id"]:b for b in task["blocks"]}; entries=result["result"]["blocks"]
-    if not isinstance(entries,list) or len(entries)!=len(byid) or {x.get("block_id") for x in entries if isinstance(x,dict)}!=set(byid): raise WorkflowError("semantic_coverage_incomplete","Result must contain exactly one entry for every exported block.")
-    checked=[]; findings=[]
-    for entry in entries:
-        bid=entry["block_id"]; state=entry.get("status"); fs=entry.get("findings")
-        if state not in {"checked","unresolved"} or not isinstance(fs,list): raise WorkflowError("semantic_entry_invalid","Each block requires checked/unresolved and a findings list.")
-        b=byid[bid]; trans=b["translation"]
-        if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
-        good=[]
-        for f in fs:
-            if not isinstance(f,dict) or f.get("category") not in CATEGORIES or not isinstance(f.get("rationale"),str) or not f["rationale"].strip() or not isinstance(f.get("evidence_refs"),list) or not f["evidence_refs"]: raise WorkflowError("semantic_finding_invalid","Findings need a supported category, rationale, and evidence references.")
-            if not _validate_span(f.get("source_span"),b["original_text"]) or trans is None or not _validate_span(f.get("translation_span"),trans): raise WorkflowError("semantic_span_invalid","Source and translation spans must exactly match their Unicode code-point slices.")
-            good.append({"block_id":bid,**f})
-        if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
-        checked.append({"block_id":bid,"status":state,"finding_count":len(good) if evidence_bound else 0})
-        if evidence_bound: findings.extend(good)
-    unique={}; cards=[]
-    for f in findings:
-        key=_sha(canonical_json({"category":f["category"],"source_span":f["source_span"],"translation_span":f["translation_span"],"problem":_normalize(f["rationale"])}))
-        if key not in unique:
-            card={"card_id":key,"category":f["category"],"block_id":f["block_id"],"source_span":f["source_span"],"translation_span":f["translation_span"],"rationale":f["rationale"],"task_refs":[],"entry_refs":[],"evidence_refs":[]}; unique[key]=card; cards.append(card)
-        card=unique[key]; card["task_refs"].append(task["task_id"]); card["entry_refs"].append({"task_id":task["task_id"],"block_id":f["block_id"]}); card["evidence_refs"].extend(f["evidence_refs"])
-    for card in cards:
-        card["task_refs"]=list(dict.fromkeys(card["task_refs"]))
-        card["evidence_refs"]=list({ _sha(canonical_json(ref)):ref for ref in card["evidence_refs"] }.values())
-        card["entry_refs"]=list({(x["task_id"],x["block_id"]):x for x in card["entry_refs"]}.values())
-    test_only=bool(task["test_only"] or producer["execution_kind"]=="controlled_test"); evidence_kind="test_only" if producer["execution_kind"]=="controlled_test" else "actual"
-    semantic={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],"standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],"task_id":task["task_id"],"attempt_id":req["attempt_id"],"status":"complete" if all(x["status"]=="checked" for x in checked) else "partial","blocks":checked,"findings":findings,"execution_evidence_status":"record_bound_not_authenticated" if evidence_bound else "not_observed","evidence_kind":evidence_kind if evidence_bound else "test_only","execution_kind":producer["execution_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
-    carddoc={"schema_version":"1.0","job_id":task["job_id"],"task_id":task["task_id"],"cards":cards,"unresolved_block_ids":[x["block_id"] for x in checked if x["status"]=="unresolved"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
-    preview="# Semantic review\n\n> Model findings are review leads, not professional approval.\n\n"+"\n".join(f"- {c['category']} — {c['block_id']}: {c['rationale']} (source {c['source_span']['start']}:{c['source_span']['end']}; translation {c['translation_span']['start']}:{c['translation_span']['end']})" for c in cards)+("\n" if cards else "- No findings reported.\n")+"\nUnresolved: "+(", ".join(carddoc["unresolved_block_ids"]) or "none")+"\n"
-    imported={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":req["attempt_id"],"status":semantic["status"],"execution_evidence_status":semantic["execution_evidence_status"],"evidence_kind":semantic["evidence_kind"],"test_only":test_only,"human_reviewed":False,"professional_approval":False}
-    out={"result.json":canonical_json({"schema_version":"1.0","task_id":task["task_id"],"attempt_id":req["attempt_id"],"result":result}),"import-report.json":canonical_json(imported),"semantic-report.json":canonical_json(semantic),"cards.json":canonical_json(carddoc),"preview.md":preview.encode()}
+    out=_build_import_outputs(task,result,req["attempt_id"],evidence_bound=evidence_bound)
     inputs=[{"role":"task_stage_manifest","path":str(Path(req["task_stage_manifest_path"]).resolve()),"sha256":hash_file(Path(req["task_stage_manifest_path"]))},{"role":"articles_stage_manifest","path":str(Path(task["articles_stage_manifest_path"]).resolve()),"sha256":hash_file(Path(task["articles_stage_manifest_path"]))},{"role":"result","path":str(resolve_local_path(req["result_path"],require_exists=True)),"sha256":hash_file(resolve_local_path(req["result_path"],require_exists=True))}]
     outputs=[{"path":n,"sha256":_sha(b)} for n,b in sorted(out.items())]
     record=build_workflow_stage_record(job=job,stage_id=req["stage_id"],stage_type="semantic_import",request=req,inputs=inputs,outputs=outputs)
@@ -111,33 +129,31 @@ def _import(path:Path)->int:
     return _response("complete","imported" if created else "idempotent",[*out,"stage-manifest.json"])
 def load_semantic_stage(stage_manifest_path:Path,*,allow_controlled_test:bool=False)->dict[str,Any]:
     stage=validate_workflow_stage(stage_manifest_path,expected_stage_type="semantic_import",allow_controlled_test=allow_controlled_test)
-    roles={x["role"]:Path(x["path"]) for x in stage["manifest"]["inputs"]}; taskstage=validate_workflow_stage(roles["task_stage_manifest"],expected_stage_type="semantic_export",allow_controlled_test=allow_controlled_test); task=load_json(taskstage["output_paths"]["task.json"])
+    roles={x["role"]:Path(x["path"]) for x in stage["manifest"]["inputs"]}
+    taskstage=validate_workflow_stage(roles["task_stage_manifest"],expected_stage_type="semantic_export",allow_controlled_test=allow_controlled_test)
+    task=load_json(taskstage["output_paths"]["task.json"]); validate_workflow_document(task,"semantic_review_task")
+    if Path(task["articles_stage_manifest_path"]).resolve()!=roles["articles_stage_manifest"].resolve(): raise WorkflowError("semantic_report_mismatch","Semantic import is bound to a different articles stage than its task.")
     current=load_articles_stage(Path(task["articles_stage_manifest_path"]),allow_controlled_test=allow_controlled_test)
+    _assert_job_identity(stage["job"],current); _assert_task_identity(task,stage["job"],current)
     byid={b["block_id"]:b for b in current["blocks"]}; translations=current["translations"]
     def current_block(bid:str)->dict[str,Any]:
         block=byid.get(bid); translation=translations.get(bid)
         if block is None: raise WorkflowError("stale_task","Semantic source scope is no longer current.")
         return {"block_id":bid,"original_text":block["original_text"],"source":block["source"],"translation":None if translation is None else translation["translation"]}
-    active=[current_block(bid) for bid in task["block_ids"]]
-    active_context=[current_block(block["block_id"]) for block in task["context_blocks"]]
+    active=[current_block(bid) for bid in task["block_ids"]]; active_context=[current_block(b["block_id"]) for b in task["context_blocks"]]
     deps={"articles_stage_manifest":hash_file(Path(task["articles_stage_manifest_path"]))}; deps.update({f"articles_output:{name}":hash_file(p) for name,p in current["output_paths"].items()})
     expected_input=_sha(canonical_json({"blocks":active,"context_blocks":active_context,"dependencies":dict(sorted(deps.items())),"job_id":task["job_id"],"source_sha256":task["source_sha256"]}))
     if active!=task["blocks"] or active_context!=task["context_blocks"] or dict(sorted(deps.items()))!=task["dependencies"] or expected_input!=task["input_sha256"]: raise WorkflowError("stale_task","Semantic report dependencies changed after task export.")
-    result_doc=load_json(stage["output_paths"]["result.json"]); result_envelope=result_doc.get("result",{}); task_result=result_envelope.get("result",{}); result_bound=validate_task_execution(task,result_envelope,taskstage)
-    if result_envelope.get("task_id")!=task["task_id"] or not isinstance(task_result.get("blocks"),list): raise WorkflowError("semantic_report_mismatch","Saved semantic result does not match its task.")
-    entries={entry.get("block_id"):entry for entry in task_result["blocks"] if isinstance(entry,dict)}
-    if set(entries)!=set(task["block_ids"]): raise WorkflowError("semantic_report_mismatch","Saved semantic result does not cover its exported task.")
+    saved=load_json(stage["output_paths"]["result.json"]); result=saved.get("result")
+    if not isinstance(result,dict): raise WorkflowError("semantic_report_mismatch","Saved result envelope is missing.")
+    validate_workflow_document(result,"semantic_review_result")
+    if result.get("task_id")!=task["task_id"] or result.get("request_sha256")!=task["request_sha256"] or result.get("input_sha256")!=task["input_sha256"]: raise WorkflowError("semantic_report_mismatch","Saved result task/request hashes differ from export.")
+    producer=result["producer"]
+    if producer["model"]!=task["expected_producer"]["model"] or producer["effort"]!=task["expected_producer"]["effort"]: raise WorkflowError("producer_mismatch","Saved producer differs from exported reviewer.")
+    evidence_bound=validate_task_execution(task,result,taskstage)
+    expected=_build_import_outputs(task,result,saved["attempt_id"],evidence_bound=evidence_bound)
+    if set(expected)!=set(stage["output_paths"]) or any(stage["output_paths"][name].read_bytes()!=contents for name,contents in expected.items()): raise WorkflowError("semantic_report_mismatch","Saved report, cards, preview, or import metadata differ from current recomputation.")
     report=load_json(stage["output_paths"]["semantic-report.json"]); carddoc=load_json(stage["output_paths"]["cards.json"])
-    expected_unresolved=[]
-    for bid in task["block_ids"]:
-        entry=entries[bid]; state=entry.get("status"); fs=entry.get("findings")
-        if state not in {"checked","unresolved"} or not isinstance(fs,list): raise WorkflowError("semantic_report_mismatch","Saved semantic result contains an invalid block state.")
-        if state=="checked" and (translations.get(bid) is None or not result_bound or report.get("execution_evidence_status")!="record_bound_not_authenticated"): state="unresolved"
-        expected_status=next((x.get("status") for x in report.get("blocks",[]) if x.get("block_id")==bid),None)
-        if expected_status!=state: raise WorkflowError("semantic_report_mismatch","Semantic report block states differ from the recomputed current result.")
-        if state=="unresolved": expected_unresolved.append(bid)
-    if carddoc.get("unresolved_block_ids")!=expected_unresolved: raise WorkflowError("semantic_report_mismatch","Card unresolved scope differs from recomputed report state.")
-    if report.get("task_id")!=task["task_id"] or report.get("test_only")!=bool(task["test_only"] or report.get("execution_kind")=="controlled_test"): raise WorkflowError("semantic_report_mismatch","Semantic report task identity or evidence state is inconsistent.")
     return {"report":report,"cards":carddoc["cards"],"unresolved_block_ids":carddoc["unresolved_block_ids"],"test_only":report["test_only"],"execution_kind":report["execution_kind"],"evidence_kind":report["evidence_kind"],"output_paths":stage["output_paths"]}
 def main(argv:list[str]|None=None)->int:
     configure_utf8_output(); p=argparse.ArgumentParser(description="Export and import independent semantic review tasks."); s=p.add_subparsers(dest="command",required=True)
