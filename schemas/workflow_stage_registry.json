@@ -8,6 +8,8 @@
     "goldset_freeze": ["blind-input.json", "answers.json", "goldset-manifest.json"],
     "goldset_evaluate": ["evaluation-report.json"],
     "sampling": ["sampling-plan.json", "review-material.md"],
+    "audit_bundle": ["bundle-manifest.json", "identity-map.json", "staging/index.md", "staging/packages.base"],
+    "audit_bundle_blocked": ["diagnostic-report.json"],
     "task_export": ["task.json", "task.md", "task-status.json"],
     "task_import": ["result.json", "import-report.json", "translation-draft.json"],
     "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],
