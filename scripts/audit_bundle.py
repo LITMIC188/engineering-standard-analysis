@@ -135,7 +135,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     source_execution_kinds={articles["report"]["execution_kind"]}
     source_execution_kinds.update(item["requirements"]["source_execution_kind"] for item in requirements)
     model_execution_kinds={item["requirements"]["model_execution_kind"] for item in requirements}
-    for block in articles["blocks"]:
+    for block in articles["report"]["blocks"]:
         lineage=block.get("translation_lineage")
         if isinstance(lineage,dict):
             producer=lineage.get("producer")
