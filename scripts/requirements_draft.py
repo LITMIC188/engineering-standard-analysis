@@ -67,11 +67,100 @@ def _validate_spans(row: dict[str,Any], source: dict[str,str]) -> list[dict[str,
         checked.append(span)
     return checked
 
+def build_requirements_outputs(*, task: dict[str,Any], result: dict[str,Any], attempt_id: str,
+                               task_stage_manifest_path: str, evidence_kind: str,
+                               import_request: dict[str,Any]) -> dict[str,Any]:
+    """Rebuild every persisted requirements product from its exported task and traced result."""
+    validate_workflow_document(task,"requirements_draft_task")
+    validate_workflow_document(result,"requirements_draft_result")
+    if task.get("task_kind")!="requirements" or result.get("task_kind")!="requirements" or result.get("task_id")!=task.get("task_id"):
+        raise WorkflowError("result_task_mismatch","Requirements result does not match its exported task.")
+    if result.get("request_sha256")!=task.get("request_sha256") or result.get("input_sha256")!=task.get("input_sha256"):
+        raise WorkflowError("result_task_mismatch","Requirements result hashes differ from the exported task.")
+    producer=result.get("producer",{})
+    expected=task.get("expected_producer",{})
+    if producer.get("model")!=expected.get("model") or producer.get("effort")!=expected.get("effort"):
+        raise WorkflowError("producer_mismatch","Requirements result producer differs from the exported expectation.")
+    if evidence_kind not in {"actual","test_only"} or not isinstance(attempt_id,str) or not attempt_id.strip():
+        raise WorkflowError("result_evidence_invalid","Requirements import requires explicit attempt and evidence provenance.")
+    validate_workflow_document(import_request,"requirements_draft_import_request")
+    if import_request.get("attempt_id")!=attempt_id or resolve_local_path(import_request["task_stage_manifest_path"],require_exists=True)!=Path(task_stage_manifest_path):
+        raise WorkflowError("task_lineage_invalid","Import attempt and task stage do not match the persisted import request.")
+    source={b["block_id"]:b["original_text"] for b in task["blocks"]}
+    rows=result["result"]["requirements"]
+    requirements=[]
+    for row in rows:
+        spans=_validate_spans(row,source)
+        if (row.get("block_id") not in source or not row["summary"].strip() or not row["rationale"].strip()
+                or not row["topic_id"].strip() or any(not field["name"].strip() for field in row["fields"])):
+            raise WorkflowError("requirements_invalid","Requirement identity, summary, rationale, topic or field name is empty or outside the exported task.")
+        if any(not item_id.strip() for item_id in row.get("test_item_ids",[])):
+            raise WorkflowError("package_scope_invalid","test_item_ids must contain explicit non-empty strings.")
+        for attr in ("fields","conditions","exceptions"):
+            for fact in row.get(attr,[]) or []:
+                _validate_spans({"source_spans":fact["source_spans"]},source)
+        rid="REQ-"+sha(canonical_json({"identity":task["input_identity"],"source_sha256":task["source_sha256"],"block_id":row["block_id"],"source_spans":spans,"summary":row["summary"]}))[:24]
+        item={**row,"requirement_id":rid,"source_spans":spans,"task_id":task["task_id"],"human_reviewed":False,
+              "source_status":"source_pending_review" if task["source_mode"]=="pending_review" else "ready_for_draft"}
+        requirements.append(item)
+    if len({item["requirement_id"] for item in requirements})!=len(requirements):
+        raise WorkflowError("duplicate_requirement","Identical source-backed requirement identities must be resolved explicitly.")
+    risk=[entry for item in requirements if (entry:=_risk_entry(item,task["source_mode"])) is not None]
+    source_execution_kind=task["execution_kind"]
+    model_execution_kind=producer["execution_kind"]
+    test_only=bool(task["test_only"] or task["input_kind"]=="synthetic" or source_execution_kind=="controlled_test"
+                   or model_execution_kind=="controlled_test" or evidence_kind=="test_only")
+    execution_kind="controlled_test" if test_only and (source_execution_kind=="controlled_test" or model_execution_kind=="controlled_test") else source_execution_kind
+    final_evidence_kind="test_only" if test_only else evidence_kind
+    outreq={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],
+        "standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],
+        "task_id":task["task_id"],"source_mode":task["source_mode"],
+        "input_kind":task["input_kind"],"execution_kind":execution_kind,
+        "source_execution_kind":source_execution_kind,"model_execution_kind":model_execution_kind,"test_only":test_only,
+        "evidence_kind":final_evidence_kind,"pass_eligible":task["source_mode"]!="pending_review" and not risk,"requirements":requirements}
+    risk_doc={"schema_version":"1.0","input_kind":task["input_kind"],"execution_kind":execution_kind,
+        "source_execution_kind":source_execution_kind,"model_execution_kind":model_execution_kind,
+        "test_only":test_only,"evidence_kind":final_evidence_kind,"items":risk}
+    packages={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],
+        "standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],
+        "task_id":task["task_id"],"source_mode":task["source_mode"],"input_kind":task["input_kind"],
+        "execution_kind":execution_kind,"source_execution_kind":source_execution_kind,"model_execution_kind":model_execution_kind,
+        "test_only":test_only,"evidence_kind":final_evidence_kind,
+        "pass_eligible":outreq["pass_eligible"],"topics":_package_groups(requirements)}
+    report={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":attempt_id,"status":"imported",
+        "execution_evidence_status":"record_bound_not_authenticated","evidence_kind":final_evidence_kind,
+        "test_only":test_only,"human_reviewed":False}
+    imported={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":attempt_id,
+        "task_stage_manifest_path":task_stage_manifest_path,"import_request":import_request,"input_kind":task["input_kind"],
+        "execution_kind":execution_kind,"source_execution_kind":source_execution_kind,"model_execution_kind":model_execution_kind,
+        "test_only":test_only,"evidence_kind":final_evidence_kind,
+        "result":result,"trace_refs":result["evidence_refs"]}
+    for value,schema_name in ((outreq,"requirements_draft_document"),(risk_doc,"requirements_draft_risk_queue"),
+                              (packages,"requirements_draft_package_candidates"),(report,"workflow_import_report"),
+                              (imported,"requirements_draft_imported_result")):
+        validate_workflow_document(value,schema_name)
+    preview="# Requirements draft preview\n\n"+"\n".join(f"- {item['requirement_id']}: {item['summary']} — pending review" for item in requirements)+"\n"
+    return {"requirements":outreq,"risk_queue":risk_doc,"package_candidates":packages,
+            "import_report":report,"imported_result":imported,"preview":preview,
+            "input_kind":task["input_kind"],"execution_kind":execution_kind,
+            "source_execution_kind":source_execution_kind,"model_execution_kind":model_execution_kind,
+            "test_only":test_only,"evidence_kind":final_evidence_kind}
+
+def _validated_evidence_kind(result: dict[str,Any]) -> str:
+    refs=result["evidence_refs"]
+    if len(refs)!=1:
+        raise WorkflowError("trace_invalid","Exactly one execution trace is required.")
+    trace_path=resolve_local_path(refs[0]["path"],require_exists=True)
+    trace=load_workflow_request(trace_path,"workflow_trace")
+    return trace["evidence_kind"]
+
 def _import(path: Path) -> int:
     req=load_workflow_request(path,"requirements_draft_import_request"); job=validate_workflow_job(Path(req["manifest_path"]))
     stage=validate_workflow_stage(Path(req["task_stage_manifest_path"]),expected_stage_type="requirements_export",allow_controlled_test=req["allow_controlled_test"])
     task=load_workflow_request(stage["output_paths"]["task.json"],"requirements_draft_task")
     if task["manifest_path"]!=str(job["manifest_path"]): raise WorkflowError("task_job_mismatch","Task does not match the requested registered job.")
+    if any(task.get(key)!=job["manifest"].get(key) for key in ("job_id","input_identity","standard_id","edition","source_sha256")):
+        raise WorkflowError("task_job_mismatch","Task identity differs from the registered job.")
     quality=current_scope(Path(task["manifest_path"]),Path(task["source_advance_manifest_path"]),Path(task["candidate_stage_manifest_path"]),task["block_ids"],source_mode=task["source_mode"],allow_controlled_test=req["allow_controlled_test"])
     expected_input=sha(canonical_json({"blocks":task["blocks"],"job_id":task["job_id"],"input_identity":task["input_identity"],"source_sha256":task["source_sha256"],"dependencies":task["dependencies"]}))
     expected_request=sha(canonical_json({k:v for k,v in task.items() if k not in {"request_sha256","manifest_path","source_advance_manifest_path","candidate_stage_manifest_path","allow_controlled_test"}}))
@@ -80,34 +169,13 @@ def _import(path: Path) -> int:
     if result["task_id"]!=task["task_id"] or result["task_kind"]!="requirements" or result["request_sha256"]!=task["request_sha256"] or result["input_sha256"]!=task["input_sha256"]: raise WorkflowError("result_task_mismatch","Result does not match its exported task.")
     if result["producer"]["model"]!=task["expected_producer"]["model"] or result["producer"]["effort"]!=task["expected_producer"]["effort"]: raise WorkflowError("producer_mismatch","Result producer differs from the exported expectation.")
     if not validate_task_execution(task,result,stage): return response("blocked","waiting_model")
-    source={b["block_id"]:b["original_text"] for b in task["blocks"]}; rows=result["result"].get("requirements")
-    if not isinstance(rows,list): raise WorkflowError("requirements_invalid","Result must contain a requirements list.")
-    requirements=[]
-    for row in rows:
-        spans=_validate_spans(row,source)
-        if not isinstance(row.get("fields"),list) or any(not isinstance(field,dict) for field in row["fields"]): raise WorkflowError("requirements_invalid","Requirement fields must be an array of objects with source spans.")
-        for attr in ("conditions","exceptions"):
-            if attr in row and (not isinstance(row[attr],list) or any(not isinstance(fact,dict) for fact in row[attr])): raise WorkflowError("requirements_invalid",f"Requirement {attr} must be an array of objects.")
-        for attr in ("fields","conditions","exceptions"):
-            for fact in row.get(attr,[]) or []: _validate_spans({"source_spans":fact.get("source_spans")},source)
-        if row.get("block_id") not in source or not isinstance(row.get("summary"),str) or not row["summary"].strip() or any(key not in row for key in ("requirement_level","applicability","fields","risk_tier","rationale","topic_id")): raise WorkflowError("requirements_invalid","Requirement summary, block identity, or required classification is missing.")
-        rid="REQ-"+sha(canonical_json({"identity":task["input_identity"],"source_sha256":task["source_sha256"],"block_id":row["block_id"],"source_spans":spans,"summary":row["summary"]}))[:24]
-        item={**row,"requirement_id":rid,"source_spans":spans,"task_id":task["task_id"],"human_reviewed":False,"source_status":"ready_for_draft"}
-        if task["source_mode"]=="pending_review": item["source_status"]="source_pending_review"
-        itemid=row.get("test_item_ids",[])
-        if not isinstance(itemid,list) or any(not isinstance(value,str) or not value for value in itemid): raise WorkflowError("package_scope_invalid","test_item_ids must contain explicit non-empty strings.")
-        requirements.append(item)
-    if len({item["requirement_id"] for item in requirements})!=len(requirements): raise WorkflowError("duplicate_requirement","Identical source-backed requirement identities must be resolved explicitly.")
-    risk=[entry for item in requirements if (entry:=_risk_entry(item,task["source_mode"])) is not None]
-    groups=_package_groups(requirements)
-    outreq={"schema_version":"1.0","job_id":task["job_id"],"input_identity":task["input_identity"],"standard_id":task["standard_id"],"edition":task["edition"],"source_sha256":task["source_sha256"],"task_id":task["task_id"],"source_mode":task["source_mode"],"pass_eligible":task["source_mode"]!="pending_review" and not risk,"requirements":requirements}
-    report={"schema_version":"1.0","task_id":task["task_id"],"attempt_id":req["attempt_id"],"status":"imported","execution_evidence_status":"record_bound_not_authenticated","evidence_kind":"test_only" if result["producer"]["execution_kind"]=="controlled_test" else "actual","test_only":bool(task["test_only"] or result["producer"]["execution_kind"]=="controlled_test"),"human_reviewed":False}
-    validate_workflow_document(outreq,"requirements_draft_document")
-    risk_doc={"schema_version":"1.0","items":risk}; validate_workflow_document(risk_doc,"requirements_draft_risk_queue")
-    validate_workflow_document(report,"workflow_import_report")
-    packages={"schema_version":"1.0","source_mode":task["source_mode"],"pass_eligible":outreq["pass_eligible"],"topics":groups}
-    validate_workflow_document(packages,"requirements_draft_package_candidates")
-    out={"result.json":canonical_json({"schema_version":"1.0","task_id":task["task_id"],"attempt_id":req["attempt_id"],"task_stage_manifest_path":str(Path(req["task_stage_manifest_path"]).resolve()),"result":result,"trace_refs":result["evidence_refs"]}),"import-report.json":canonical_json(report),"requirements.json":canonical_json(outreq),"risk-queue.json":canonical_json(risk_doc),"package-candidates.json":canonical_json(packages),"preview.md":("# Requirements draft preview\n\n"+"\n".join(f"- {r['requirement_id']}: {r['summary']} — pending review" for r in requirements)+"\n").encode()}
+    task_stage_path=str(Path(req["task_stage_manifest_path"]).resolve())
+    derived=build_requirements_outputs(task=task,result=result,attempt_id=req["attempt_id"],
+        task_stage_manifest_path=task_stage_path,evidence_kind=_validated_evidence_kind(result),import_request=req)
+    imported_result=derived["imported_result"]
+    out={"result.json":canonical_json(imported_result),"import-report.json":canonical_json(derived["import_report"]),
+        "requirements.json":canonical_json(derived["requirements"]),"risk-queue.json":canonical_json(derived["risk_queue"]),
+        "package-candidates.json":canonical_json(derived["package_candidates"]),"preview.md":derived["preview"].encode()}
     stage_dir=resolve_workflow_stage_directory(job,req["stage_id"]); inputs=[{"role":"task_stage_manifest","path":str(Path(req["task_stage_manifest_path"]).resolve()),"sha256":hash_file(Path(req["task_stage_manifest_path"]))},{"role":"result","path":str(result_path),"sha256":hash_file(result_path)}]
     for ref in result["evidence_refs"]:
         trace_path=resolve_local_path(ref["path"],require_exists=True); trace_value=load_workflow_request(trace_path,"workflow_trace")
@@ -132,36 +200,53 @@ def load_requirements_stage(stage_manifest_path: Path, *, allow_controlled_test:
     risk=load_workflow_request(stage["output_paths"]["risk-queue.json"],"requirements_draft_risk_queue")
     packages=load_workflow_request(stage["output_paths"]["package-candidates.json"],"requirements_draft_package_candidates")
     result_doc=load_workflow_request(stage["output_paths"]["result.json"],"requirements_draft_imported_result")
+    report=load_workflow_request(stage["output_paths"]["import-report.json"],"workflow_import_report")
     roles={item["role"]:item["path"] for item in stage["manifest"]["inputs"]}; task_manifest=roles.get("task_stage_manifest"); result_path=roles.get("result")
-    if not task_manifest or not result_path or result_doc["task_stage_manifest_path"]!=task_manifest: raise WorkflowError("task_lineage_invalid","Requirements import does not bind its task and result inputs.")
+    if not task_manifest or not result_path or resolve_local_path(result_doc["task_stage_manifest_path"],require_exists=True)!=resolve_local_path(task_manifest,require_exists=True): raise WorkflowError("task_lineage_invalid","Requirements import does not bind its task and result inputs.")
     imported_result=load_workflow_request(resolve_local_path(result_path,require_exists=True),"requirements_draft_result")
     if imported_result!=result_doc["result"] or imported_result.get("evidence_refs")!=result_doc.get("trace_refs"): raise WorkflowError("result_lineage_invalid","Saved result differs from its bound result input.")
     task_stage=validate_workflow_stage(Path(task_manifest),expected_stage_type="requirements_export",allow_controlled_test=allow_controlled_test)
     task=load_workflow_request(task_stage["output_paths"]["task.json"],"requirements_draft_task")
+    import_request=result_doc["import_request"]
+    validate_workflow_document(import_request,"requirements_draft_import_request")
+    if (sha(canonical_json(import_request))!=stage["manifest"]["request_sha256"]
+            or import_request["stage_id"]!=stage["manifest"]["stage_id"]
+            or import_request["attempt_id"]!=result_doc["attempt_id"]
+            or resolve_local_path(import_request["manifest_path"],require_exists=True)!=resolve_local_path(task["manifest_path"],require_exists=True)
+            or resolve_local_path(import_request["task_stage_manifest_path"],require_exists=True)!=resolve_local_path(task_manifest,require_exists=True)
+            or resolve_local_path(import_request["result_path"],require_exists=True)!=resolve_local_path(result_path,require_exists=True)):
+        raise WorkflowError("task_lineage_invalid","Persisted import request does not match its stage hash, task, result or attempt.")
+    identity_keys=("job_id","input_identity","standard_id","edition","source_sha256")
+    if any(stage["manifest"].get(key)!=task_stage["manifest"].get(key) or task.get(key)!=task_stage["manifest"].get(key) for key in identity_keys):
+        raise WorkflowError("task_lineage_invalid","Import, task and registered source identities do not match.")
+    if len(imported_result["evidence_refs"])!=1:
+        raise WorkflowError("task_lineage_invalid","Requirements import must bind exactly one task trace and raw record.")
+    trace_ref=imported_result["evidence_refs"][0]
+    trace_path=resolve_local_path(trace_ref["path"],require_exists=True)
+    trace_value=load_workflow_request(trace_path,"workflow_trace")
+    raw_path=resolve_local_path(trace_value["raw_record"]["path"],require_exists=True)
+    if set(roles)!={"task_stage_manifest","result","trace","trace_raw_record"} or resolve_local_path(roles["trace"],require_exists=True)!=trace_path or resolve_local_path(roles["trace_raw_record"],require_exists=True)!=raw_path:
+        raise WorkflowError("task_lineage_invalid","Import stage roles do not exactly bind the task, result, trace and raw record.")
     quality=current_scope(Path(task["manifest_path"]),Path(task["source_advance_manifest_path"]),Path(task["candidate_stage_manifest_path"]),task["block_ids"],source_mode=task["source_mode"],allow_controlled_test=allow_controlled_test)
     scope_hash=sha(canonical_json({"blocks":task["blocks"],"job_id":task["job_id"],"input_identity":task["input_identity"],"source_sha256":task["source_sha256"],"dependencies":task["dependencies"]}))
     request_hash=sha(canonical_json({k:v for k,v in task.items() if k not in {"request_sha256","manifest_path","source_advance_manifest_path","candidate_stage_manifest_path","allow_controlled_test"}}))
     if task["task_id"]!=result_doc["task_id"] or quality["blocks"]!=task["blocks"] or quality["dependency_hashes"]!=task["dependencies"] or scope_hash!=task["input_sha256"] or request_hash!=task["request_sha256"]: raise WorkflowError("stale_task","Requirements draft no longer matches current source scope.")
+    if any(task.get(key)!=quality["job"]["manifest"].get(key) for key in identity_keys):
+        raise WorkflowError("task_lineage_invalid","Exported task identity no longer matches its registered source.")
     if not validate_task_execution(task,imported_result,task_stage): raise WorkflowError("trace_missing","Requirements import has no bound task execution evidence.")
-    source={b["block_id"]:b["original_text"] for b in task["blocks"]}
-    for row in req["requirements"]:
-        if row.get("task_id")!=task["task_id"]: raise WorkflowError("task_lineage_invalid","A requirement is not bound to the imported task.")
-        _validate_spans(row,source)
-        expected_id="REQ-"+sha(canonical_json({"identity":task["input_identity"],"source_sha256":task["source_sha256"],"block_id":row["block_id"],"source_spans":row["source_spans"],"summary":row["summary"]}))[:24]
-        if row.get("requirement_id")!=expected_id: raise WorkflowError("requirement_identity_mismatch","Requirement identity does not match its bound source and spans.")
-        for attr in ("fields","conditions","exceptions"):
-            for fact in row.get(attr,[]) or []: _validate_spans({"source_spans":fact.get("source_spans")},source)
-    expected_risk=[entry for item in req["requirements"] if (entry:=_risk_entry(item,task["source_mode"])) is not None]
-    expected_pass=task["source_mode"]!="pending_review" and not expected_risk
-    expected_packages={"schema_version":"1.0","source_mode":task["source_mode"],"pass_eligible":expected_pass,"topics":_package_groups(req["requirements"])}
-    if risk!={"schema_version":"1.0","items":expected_risk} or packages!=expected_packages or req["pass_eligible"]!=expected_pass:
-        raise WorkflowError("risk_or_package_recomputation_mismatch","Saved risk or package eligibility differs from the source-bound requirements.")
-    eligible=req["pass_eligible"] and not risk["items"]
-    if req["source_mode"]=="pending_review" and eligible: raise WorkflowError("pending_review_release_invalid","Pending-review requirements cannot be pass eligible.")
-    if packages["source_mode"]!=req["source_mode"] or packages["pass_eligible"]!=req["pass_eligible"]:
-        raise WorkflowError("package_candidate_recomputation_mismatch","Package candidates cannot weaken the source review status.")
-    return {"stage":stage,"requirements":req,"risk_queue":risk,"package_candidates":packages,"pass_eligible":eligible}
-
+    evidence_kind=_validated_evidence_kind(imported_result)
+    expected=build_requirements_outputs(task=task,result=imported_result,attempt_id=result_doc["attempt_id"],
+        task_stage_manifest_path=str(resolve_local_path(task_manifest,require_exists=True)),evidence_kind=evidence_kind,
+        import_request=import_request)
+    actual_preview=stage["output_paths"]["preview.md"].read_text(encoding="utf-8")
+    if (req!=expected["requirements"] or risk!=expected["risk_queue"] or packages!=expected["package_candidates"]
+            or report!=expected["import_report"] or result_doc!=expected["imported_result"] or actual_preview!=expected["preview"]):
+        raise WorkflowError("requirements_recomputation_mismatch","Saved requirement, risk, package, preview or report output differs from the bound task result.")
+    eligible=expected["requirements"]["pass_eligible"] and not expected["risk_queue"]["items"]
+    return {"stage":stage,"requirements":req,"risk_queue":risk,"package_candidates":packages,"pass_eligible":eligible,
+        "input_kind":expected["input_kind"],"execution_kind":expected["execution_kind"],
+        "source_execution_kind":expected["source_execution_kind"],"model_execution_kind":expected["model_execution_kind"],
+        "test_only":expected["test_only"],"evidence_kind":expected["evidence_kind"]}
 def main(argv: list[str]|None=None)->int:
     configure_utf8_output(); p=argparse.ArgumentParser(description="Export/import source-bound requirement extraction tasks."); sub=p.add_subparsers(dest="command",required=True)
     for n in ("export","import"): q=sub.add_parser(n); q.add_argument("--request",required=True,type=Path)
