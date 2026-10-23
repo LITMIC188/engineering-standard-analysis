@@ -109,7 +109,7 @@ class GoldsetCliTests(unittest.TestCase):
                 return json.loads(result.stdout)
             run(req_cli, ["export", "--request", str(req_export)], 0)
             req_task = json.loads((manifest.parent / "workflow-stages" / "source-only-req-export" / "task.json").read_text(encoding="utf-8"))
-            span = {"block_id": block["block_id"], "start": 0, "end": 3, "quote": "若压力"}
+            span = {"block_id": block["block_id"], "start": 5, "end": 6, "quote": "5"}
             requirement = {"block_id": block["block_id"], "source_spans": [span], "summary": "安全要求",
                 "requirement_level": "mandatory", "applicability": "applicable",
                 "fields": [{"name": "action", "source_spans": [span]}],
@@ -148,6 +148,9 @@ class GoldsetCliTests(unittest.TestCase):
             samples = json.loads((manifest.parent / "workflow-stages" / "source-only-goldset-export" / "samples.json").read_text(encoding="utf-8"))
             self.assertEqual({item["category"] for item in samples["samples"]},
                 {"number", "unit", "negation", "condition", "safety"})
+            number_sample = next(item for item in samples["samples"] if item["category"] == "number")
+            self.assertTrue(any(item["category"] == "safety" and item["source_span"] == number_sample["source_span"]
+                for item in samples["samples"]))
             self.assertTrue(any(item["category"] == "negation" for item in samples["samples"]))
             self.assertTrue(all(item["translation_required"] is False and item["translation_span"] is None and item["translation_text"] is None for item in samples["samples"]))
             self.assertTrue(all(item["source_locator"]["sha256"] == candidate["source"]["sha256"] for item in samples["samples"]))
@@ -203,6 +206,48 @@ class GoldsetCliTests(unittest.TestCase):
             self.assertEqual(report["per_category"]["negation"]["TP"], 1)
             self.assertEqual(report["execution_kind"], "controlled_test")
             self.assertEqual(report["source_mode"], "source_only")
+
+            invalid_translation_freeze = json.loads(freeze_req.read_text(encoding="utf-8"))
+            invalid_translation_freeze.update({"stage_id": "source-only-freeze-invalid-translation",
+                "task_id": "source-only-invalid-translation-task"})
+            invalid_translation_freeze_path = root / "source-only-freeze-invalid-translation.json"
+            invalid_translation_freeze_path.write_text(json.dumps(invalid_translation_freeze), encoding="utf-8")
+            run(CLI, ["freeze", "--request", str(invalid_translation_freeze_path)], 0)
+            invalid_translation_dir = manifest.parent / "workflow-stages" / "source-only-freeze-invalid-translation"
+            invalid_translation_blind = json.loads((invalid_translation_dir / "blind-input.json").read_text(encoding="utf-8"))
+            invalid_translation_body = {"samples": [{"sample_id": item["sample_id"], "findings": (
+                [{"category": "negation", "source_span": item["source_span"],
+                    "translation_span": {"start": 0, "end": 1, "quote": "x"}}]
+                if item["sample_id"] == negation["sample_id"] else [])} for item in invalid_translation_blind["samples"]]}
+            invalid_translation_digest = hashlib.sha256(canonical_json(invalid_translation_body)).hexdigest()
+            invalid_translation_ref = "codex-agent:source-only-invalid-translation"
+            invalid_translation_trace_base = {"task_ref": invalid_translation_ref, "turn_or_call_id": "source-only-invalid-translation",
+                "model": "fixture-model", "effort": "medium", "task_id": invalid_translation_blind["task_id"],
+                "task_kind": "semantic_review", "request_sha256": invalid_translation_blind["request_sha256"],
+                "result_content_sha256": invalid_translation_digest, "evidence_kind": "test_only"}
+            invalid_translation_raw = root / "invalid-translation-raw.json"
+            invalid_translation_raw.write_bytes(canonical_json(invalid_translation_trace_base))
+            invalid_translation_trace = root / "invalid-translation-trace.json"
+            invalid_translation_trace.write_bytes(canonical_json({"schema_version": "1.0", "capture_method": "codex_subagent_tool",
+                **invalid_translation_trace_base, "captured_at": "2026-10-23T00:00:00Z",
+                "raw_record": {"path": str(invalid_translation_raw),
+                    "sha256": hashlib.sha256(invalid_translation_raw.read_bytes()).hexdigest()}}))
+            invalid_translation_result = root / "invalid-translation-result.json"
+            invalid_translation_result.write_bytes(canonical_json({"schema_version": "1.0",
+                "task_id": invalid_translation_blind["task_id"], "task_kind": "semantic_review",
+                "request_sha256": invalid_translation_blind["request_sha256"],
+                "input_sha256": invalid_translation_blind["input_sha256"],
+                "producer": {"execution_kind": "controlled_test", "model": "fixture-model", "effort": "medium",
+                    "task_ref": invalid_translation_ref}, "result": invalid_translation_body,
+                "evidence_refs": [{"kind": "codex_task_trace", "path": str(invalid_translation_trace),
+                    "sha256": hashlib.sha256(invalid_translation_trace.read_bytes()).hexdigest()}]}))
+            invalid_translation_eval = root / "invalid-translation-evaluate.json"
+            invalid_translation_eval.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-evaluate-invalid-translation",
+                "freeze_stage_manifest_path": str(invalid_translation_dir / "stage-manifest.json"),
+                "result_path": str(invalid_translation_result), "allow_controlled_test": True}), encoding="utf-8")
+            invalid_translation_response = run(CLI, ["evaluate", "--request", str(invalid_translation_eval)], 3)
+            self.assertEqual(invalid_translation_response["code"], "evaluation_span_invalid")
 
     def test_export_freeze_and_blind_evaluate_preserve_exact_unit_scoring(self) -> None:
         """Exercise the frozen file handoff through all three public CLI stages."""
@@ -435,6 +480,31 @@ class GoldsetCliTests(unittest.TestCase):
             no_trace_report = json.loads((manifest.parent / "workflow-stages" / "goldset-evaluate-no-trace" / "evaluation-report.json").read_text(encoding="utf-8"))
             self.assertEqual((no_trace_report["status"], no_trace_report["execution_evidence"]),
                 ("insufficient_evidence", "missing"))
+
+            invalid_freeze = json.loads(freeze_req.read_text(encoding="utf-8"))
+            invalid_freeze.update({"stage_id": "goldset-freeze-invalid-span", "task_id": "goldset-invalid-span-task"})
+            invalid_freeze_path = root / "goldset-freeze-invalid-span.json"
+            invalid_freeze_path.write_text(json.dumps(invalid_freeze), encoding="utf-8")
+            self.invoke(["freeze", "--request", str(invalid_freeze_path)], 0)
+            invalid_freeze_dir = manifest.parent / "workflow-stages" / "goldset-freeze-invalid-span"
+            invalid_blind = json.loads((invalid_freeze_dir / "blind-input.json").read_text(encoding="utf-8"))
+            invalid_sample = invalid_blind["samples"][0]
+            invalid_finding = {"category": invalid_sample["category"],
+                "source_span": {"start": len(invalid_sample["source_text"]) + 1,
+                    "end": len(invalid_sample["source_text"]) + 2, "quote": "forged"},
+                "translation_span": invalid_sample["translation_span"]}
+            invalid_body = {"samples": [{"sample_id": sample["sample_id"],
+                "findings": [invalid_finding] if sample["sample_id"] == invalid_sample["sample_id"] else []}
+                for sample in invalid_blind["samples"]]}
+            invalid_result_path = root / "goldset-invalid-span-result.json"
+            invalid_result_path.write_bytes(canonical_json(traced_payload(invalid_blind, invalid_body,
+                "semantic_review", "invalid-span-fixture")))
+            invalid_evaluate_path = root / "goldset-invalid-span-evaluate.json"
+            invalid_evaluate_path.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "goldset-evaluate-invalid-span", "freeze_stage_manifest_path": str(invalid_freeze_dir / "stage-manifest.json"),
+                "result_path": str(invalid_result_path), "allow_controlled_test": True}), encoding="utf-8")
+            invalid_response = self.invoke(["evaluate", "--request", str(invalid_evaluate_path)], 3)
+            self.assertEqual(json.loads(invalid_response.stdout)["code"], "evaluation_span_invalid")
 
             all_uncertain_answers = {**annotation, "answers": [
                 {"sample_id": sample["sample_id"], "uncertain": True, "expected_findings": []}

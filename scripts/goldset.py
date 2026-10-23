@@ -115,12 +115,12 @@ def _build_samples(job: dict[str, Any], req_stage: dict[str, Any], sem_stage: di
         if block_id in safety_blocks:
             safety_rows = [row for row in requirements.get("requirements", []) if row.get("block_id") == block_id and
                 row.get("requirement_id") in safety_requirements]
-            known = {(item["span"]["start"], item["span"]["end"], item["span"]["quote"]) for item in candidates}
+            known = {(item["category"], item["span"]["start"], item["span"]["end"], item["span"]["quote"]) for item in candidates}
             for row in safety_rows:
                 for source_span in row.get("source_spans", []):
-                    key = (source_span["start"], source_span["end"], source_span["quote"])
+                    key = ("safety", source_span["start"], source_span["end"], source_span["quote"])
                     if key not in known:
-                        candidates.append({"category": "safety", "span": {"start": key[0], "end": key[1], "quote": key[2]}})
+                        candidates.append({"category": key[0], "span": {"start": key[1], "end": key[2], "quote": key[3]}})
                         known.add(key)
         for candidate in candidates:
             category, source_span = candidate["category"], candidate["span"]
@@ -396,6 +396,28 @@ def score_goldset_results(samples: list[dict[str, Any]], answers: list[dict[str,
         "missed_findings": [finding for x in per_category.values() for finding in x["missed_findings"]]}
 
 
+def _validate_prediction_spans(samples: list[dict[str, Any]], predictions: list[dict[str, Any]]) -> None:
+    sample_rows = {row["sample_id"]: row for row in samples}
+    for prediction in predictions:
+        sample = sample_rows.get(prediction["sample_id"])
+        if sample is None:
+            raise WorkflowError("evaluation_samples_invalid", "Model findings must reference a sample in the blind task.")
+        for finding in prediction["findings"]:
+            source_span = finding["source_span"]
+            source_text = sample["source_text"]
+            if (not _span(source_span) or source_span["end"] > len(source_text) or
+                    source_text[source_span["start"]:source_span["end"]] != source_span["quote"]):
+                raise WorkflowError("evaluation_span_invalid", "Model source spans must exactly match the bound source text.")
+            translation_span = finding["translation_span"]
+            if sample["translation_required"]:
+                translation_text = sample["translation_text"]
+                if (not _span(translation_span) or translation_span["end"] > len(translation_text) or
+                        translation_text[translation_span["start"]:translation_span["end"]] != translation_span["quote"]):
+                    raise WorkflowError("evaluation_span_invalid", "Model translation spans must exactly match the bound translation text.")
+            elif translation_span is not None:
+                raise WorkflowError("evaluation_span_invalid", "Source-only model findings must not contain translation spans.")
+
+
 def _export(request_path: Path) -> int:
     req = load_workflow_request(request_path, "goldset_export_request")
     job = validate_workflow_job(Path(req["manifest_path"]))
@@ -547,6 +569,7 @@ def _evaluate(request_path: Path) -> int:
         submitted = task_samples.get(sample["sample_id"])
         if submitted != sample:
             raise WorkflowError("goldset_sample_stale", "Blind task and frozen samples differ.")
+    _validate_prediction_spans(blind["samples"], result["result"]["samples"])
     score = score_goldset_results(blind["samples"], answers["answers"], result["result"]["samples"], execution_evidence=has_trace)
     report = {"schema_version": "1.0", **score,
         "execution_evidence": "bound" if has_trace else "missing", "test_only": bool(blind["test_only"] or task["test_only"]),
