@@ -156,6 +156,18 @@ class SamplingCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def attempt_typed_stage(self, stage_manifest: Path, *, allow_controlled_test: bool) -> dict:
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT / "scripts") + os.pathsep + env.get("PYTHONPATH", "")
+        code = ("import json,sys; from pathlib import Path; from sampling import load_sampling_stage; "
+                "from workflow_contract import WorkflowError; "
+                "\ntry: load_sampling_stage(Path(sys.argv[1]), allow_controlled_test=" + repr(allow_controlled_test) + "); print(json.dumps({'accepted':True}))"
+                "\nexcept WorkflowError as error: print(json.dumps({'code':error.code}))")
+        result = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(stage_manifest)],
+            cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
     def test_full_source_population_and_single_stratum_targets_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -177,6 +189,32 @@ class SamplingCliTests(unittest.TestCase):
             self.assertEqual(loaded["source_identity"]["source_sha256"], plan["source_sha256"])
             self.assertEqual(loaded["plan"], plan)
             self.assertTrue(loaded["test_only"])
+
+    def test_synthetic_sampling_stage_requires_explicit_consumer_authorization(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, candidate, review = self.prepare_reviewed_source(root, 9)
+            _, stage = self.invoke(root, manifest, candidate, review, "consumer-policy")
+            stage_manifest = stage / "stage-manifest.json"
+            self.assertEqual(self.attempt_typed_stage(stage_manifest, allow_controlled_test=False),
+                             {"code":"controlled_test_forbidden"})
+            self.assertEqual(self.attempt_typed_stage(stage_manifest, allow_controlled_test=True),
+                             {"accepted":True})
+
+    def test_actual_user_provided_sampling_stage_remains_consumable_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            helper = review_fixture.SourceReviewCliTests()
+            manifest, candidate, _, candidate_data = helper.candidate_stage(root, input_kind="user_provided")
+            _, review_dir = helper.run_review(root, "consumer-policy-review", manifest, candidate,
+                                              candidate_data, exit_code=0)
+            _, stage = self.invoke(root, manifest, candidate, review_dir / "stage-manifest.json", "actual-consumer-policy")
+            plan = json.loads((stage / "sampling-plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan["input_kind"], "user_provided")
+            self.assertEqual(plan["execution_kind"], "actual_local")
+            self.assertFalse(plan["test_only"])
+            self.assertEqual(self.attempt_typed_stage(stage / "stage-manifest.json", allow_controlled_test=False),
+                             {"accepted":True})
 
     def test_unmapped_risk_evidence_cannot_be_downgraded_by_caller(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
