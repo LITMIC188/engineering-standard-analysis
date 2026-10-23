@@ -69,11 +69,6 @@ def _source_inputs(request: dict[str, Any]) -> dict[str, Any]:
         raise WorkflowError("controlled_test_forbidden", "Controlled-test execution cannot be combined with user-provided source evidence.")
     if any(candidate.get(key) != job["manifest"].get(key) for key in ("job_id", "input_identity", "standard_id", "edition")) or candidate.get("source", {}).get("sha256") != job["manifest"]["source_sha256"]:
         raise WorkflowError("sampling_identity_mismatch", "Candidate source differs from the registered job.")
-    controls = job["job_dir"] / "control-events"
-    if controls.exists():
-        if not controls.is_dir() or not any(controls.iterdir()):
-            raise WorkflowError("control_chain_invalid", "Existing control-events state is incomplete or unsupported.")
-        raise WorkflowError("control_chain_unsupported", "Sampling cannot proceed while control-event state cannot be safely reconstructed.")
     review_path = resolve_local_path(request["source_review_stage_manifest_path"], require_exists=True)
     review = load_review_stage(review_path)
     roles = {item["role"]: item["path"] for item in review["manifest"]["inputs"]}
@@ -114,13 +109,14 @@ def _note_evidence(data: dict[str, Any], *, input_kind: str, execution_kind: str
     evidence["test_only"] = bool(evidence["test_only"] or test_only or execution_kind == "controlled_test")
 
 
-def _semantic_stage(request_path: str, job: dict[str, Any], allow_controlled_test: bool) -> dict[str, Any]:
+def _semantic_stage(request_path: str, job: dict[str, Any], allow_controlled_test: bool,
+                    quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     try:
         from semantic_review import load_semantic_stage
     except ImportError as error:
         raise WorkflowError("semantic_stage_loader_unavailable", "Semantic risk inputs were supplied, but the semantic stage loader is not available in this integration checkout.") from error
     loaded = load_semantic_stage(resolve_local_path(request_path, require_exists=True),
-                                 allow_controlled_test=allow_controlled_test)
+                                 allow_controlled_test=allow_controlled_test, quality_purpose=quality_purpose)
     report = loaded["report"]
     identity = ("job_id", "input_identity", "standard_id", "edition", "source_sha256")
     if any(report.get(key) != job.get(key) for key in identity):
@@ -146,7 +142,8 @@ def _risk_overrides(request: dict[str, Any], page_map: dict[int, Any]) -> dict[i
     return result
 
 
-def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dict[str, Any]]:
+def _build_population(request: dict[str, Any], data: dict[str, Any],
+                      quality_purpose: str = "ordinary_consume") -> list[dict[str, Any]]:
     candidate, job = data["candidate"], data["job"]["manifest"]
     if request["stage_kind"] == "source":
         page_map = {page["pdf_page"]: page for page in candidate["pages"]}
@@ -169,7 +166,7 @@ def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dic
         for path_value in request.get("requirements_stage_manifest_paths", []):
             from requirements_draft import load_requirements_stage
             loaded = load_requirements_stage(resolve_local_path(path_value, require_exists=True),
-                                            allow_controlled_test=request["allow_controlled_test"])
+                                            allow_controlled_test=request["allow_controlled_test"], quality_purpose=quality_purpose)
             if loaded["requirements"].get("job_id") != job["job_id"] or any(loaded["requirements"].get(key) != job.get(key) for key in ("input_identity", "standard_id", "edition", "source_sha256")):
                 raise WorkflowError("sampling_identity_mismatch", "Requirements stage belongs to a different job.")
             _note_evidence(data, input_kind=loaded["input_kind"], execution_kind=loaded["execution_kind"],
@@ -185,7 +182,7 @@ def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dic
         semantic_global = False
         if request.get("semantic_stage_manifest_paths"):
             for path_value in request["semantic_stage_manifest_paths"]:
-                loaded = _semantic_stage(path_value, job, request["allow_controlled_test"])
+                loaded = _semantic_stage(path_value, job, request["allow_controlled_test"], quality_purpose)
                 _note_evidence(data, input_kind=loaded["input_kind"], execution_kind=loaded["execution_kind"],
                                test_only=loaded["test_only"])
                 semantic_findings.extend({"risk_tier":"unknown", "status":"open", "affected_block_ids":[card["block_id"]],
@@ -236,7 +233,7 @@ def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dic
         raise WorkflowError("translation_stage_required", "Translation sampling requires a committed articles stage.")
     from draft_articles import load_articles_stage
     articles = load_articles_stage(resolve_local_path(request["articles_stage_manifest_path"], require_exists=True),
-                                   allow_controlled_test=request["allow_controlled_test"])
+                                   allow_controlled_test=request["allow_controlled_test"], quality_purpose=quality_purpose)
     if any(articles["report"].get(key) != job.get(key) for key in ("job_id", "input_identity", "standard_id", "edition", "source_sha256")):
         raise WorkflowError("sampling_identity_mismatch", "Articles stage belongs to a different job.")
     _note_evidence(data, input_kind=articles["report"]["input_kind"], execution_kind=articles["report"]["execution_kind"],
@@ -248,7 +245,7 @@ def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dic
     translation_semantic_global = False
     if request.get("semantic_stage_manifest_paths"):
         for path_value in request["semantic_stage_manifest_paths"]:
-            loaded = _semantic_stage(path_value, job, request["allow_controlled_test"])
+            loaded = _semantic_stage(path_value, job, request["allow_controlled_test"], quality_purpose)
             _note_evidence(data, input_kind=loaded["input_kind"], execution_kind=loaded["execution_kind"],
                            test_only=loaded["test_only"])
             translation_semantic_findings.extend(loaded.get("cards", []))
@@ -262,7 +259,7 @@ def _build_population(request: dict[str, Any], data: dict[str, Any]) -> list[dic
     for path_value in request.get("requirements_stage_manifest_paths", []):
         from requirements_draft import load_requirements_stage
         loaded = load_requirements_stage(resolve_local_path(path_value, require_exists=True),
-                                         allow_controlled_test=request["allow_controlled_test"])
+                                         allow_controlled_test=request["allow_controlled_test"], quality_purpose=quality_purpose)
         if any(loaded["requirements"].get(key) != job.get(key) for key in ("job_id", "input_identity", "standard_id", "edition", "source_sha256")):
             raise WorkflowError("sampling_identity_mismatch", "Requirements stage belongs to a different job.")
         _note_evidence(data, input_kind=loaded["input_kind"], execution_kind=loaded["execution_kind"],
@@ -421,8 +418,11 @@ def plan(request_path: Path) -> int:
          data["candidate"].get("producer", {}).get("execution_kind") == "controlled_test")
             and not request["allow_controlled_test"]):
         raise WorkflowError("controlled_test_forbidden", "Synthetic or controlled source evidence requires allow_controlled_test=true.")
+    from quality_control import assert_quality_consumable
+    quality_epoch = assert_quality_consumable(manifest_path, stage_kind="source_sampling" if request["stage_kind"]=="source" else "translation_sampling")
     population = _build_population(request, data)
     result = _make_plan(request, data, population)
+    result["quality_epoch"] = quality_epoch
     validate_workflow_document(result, "sampling_plan")
     output_bytes = {"sampling-plan.json":canonical_json(result), "review-material.md":_render_review_material(result)}
     inputs = _input_records(request, data, manifest_path)
@@ -434,6 +434,16 @@ def plan(request_path: Path) -> int:
 
 
 def load_sampling_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
+    """Authorize and validate a committed sampling stage for ordinary use."""
+    return _load_sampling_stage(stage_manifest_path, allow_controlled_test=allow_controlled_test, control_record=False)
+
+
+def validate_sampling_stage_for_control(stage_manifest_path: Path) -> dict[str, Any]:
+    """Integrity-only validation used to bind a new control event to its historical sample."""
+    return _load_sampling_stage(stage_manifest_path, allow_controlled_test=True, control_record=True)
+
+
+def _load_sampling_stage(stage_manifest_path: Path, *, allow_controlled_test: bool, control_record: bool) -> dict[str, Any]:
     """Validate a committed sampling stage and recompute its bound sampling plan."""
     stage = validate_workflow_stage(stage_manifest_path, expected_stage_type="sampling", allow_controlled_test=allow_controlled_test)
     record = stage["manifest"]
@@ -443,22 +453,36 @@ def load_sampling_stage(stage_manifest_path: Path, *, allow_controlled_test: boo
     if not candidate_path or not review_path or not manifest_path:
         raise WorkflowError("sampling_inputs_missing", "Sampling stage does not bind its required upstream stages.")
     payload = committed_plan["request"]
+    if control_record:
+        current_epoch = committed_plan.get("quality_epoch")
+    else:
+        from quality_control import assert_quality_consumable, resolve_quality_control
+        consumer_stage = "source_sampling" if payload["stage_kind"]=="source" else "translation_sampling"
+        control_state = resolve_quality_control(Path(manifest_path), stage_kind=consumer_stage)
+        current_epoch = assert_quality_consumable(Path(manifest_path), stage_kind=consumer_stage)
+        if "quality_epoch" not in committed_plan and control_state["events"]:
+            raise WorkflowError("stale_sampling_plan", "A sampling plan without a quality epoch cannot be consumed after control events exist.")
+        if committed_plan.get("quality_epoch") != current_epoch:
+            raise WorkflowError("stale_sampling_plan", "Sampling plan quality epoch changed; create a new plan.")
     if payload.get("stage_id") != record["stage_id"] or payload.get("manifest_path") != manifest_path:
         raise WorkflowError("sampling_request_mismatch", "Committed sampling request differs from its bound stage inputs.")
     if hashlib.sha256(canonical_json(payload)).hexdigest() != record["request_sha256"]:
         raise WorkflowError("sampling_request_mismatch", "Committed sampling request hash differs from its stage manifest.")
     if committed_plan.get("job_id") != record["job_id"]:
         raise WorkflowError("sampling_identity_mismatch", "Sampling plan identity differs from its committed stage.")
+    quality_purpose = "diagnostic_recheck" if control_record else "ordinary_consume"
     data = _source_inputs(payload)
     expected_inputs = _input_paths(payload, data, Path(manifest_path))
     if set(roles) != set(expected_inputs) or any(Path(roles[role]) != expected_inputs[role] for role in expected_inputs):
         raise WorkflowError("sampling_input_set_mismatch", "Sampling stage input roles differ from its source-bound request.")
-    computed = _make_plan(payload, data, _build_population(payload, data))
+    computed = _make_plan(payload, data, _build_population(payload, data, quality_purpose))
+    if "quality_epoch" in committed_plan:
+        computed["quality_epoch"] = current_epoch
     if canonical_json(computed) != canonical_json(committed_plan):
         raise WorkflowError("sampling_recomputation_mismatch", "Committed sampling plan differs from current bound source stages.")
     if stage["output_paths"]["review-material.md"].read_bytes() != _render_review_material(computed):
         raise WorkflowError("sampling_material_recomputation_mismatch", "Committed review material differs from the recomputed selection.")
-    return {"stage":stage, "plan":computed, "output_paths":stage["output_paths"],
+    return {"stage":stage, "plan":computed, "output_paths":stage["output_paths"], "quality_purpose":quality_purpose,
             "input_kind":computed["input_kind"], "execution_kind":computed["execution_kind"],
             "evidence_kind":computed["evidence_kind"],
             "source_identity":{"job_id":data["job"]["manifest"]["job_id"],
@@ -480,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
         request_path = resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd()/args.request), require_exists=True)
         return plan(request_path)
     except (WorkflowError, ContractError) as error:
-        status = "conflict" if error.code in {"stage_conflict", "stage_input_changed", "stage_registration_mismatch", "sampling_recomputation_mismatch", "sampling_material_recomputation_mismatch", "stage_commit_failed"} else "blocked" if error.code in {"controlled_test_forbidden", "candidate_pages_incomplete", "risk_evidence_incomplete", "translation_stage_required", "control_chain_invalid", "control_chain_unsupported", "semantic_stage_loader_unavailable"} else "rejected"
+        status = "conflict" if error.code in {"stage_conflict", "stage_input_changed", "stage_registration_mismatch", "sampling_recomputation_mismatch", "sampling_material_recomputation_mismatch", "stage_commit_failed"} else "blocked" if error.code in {"controlled_test_forbidden", "candidate_pages_incomplete", "risk_evidence_incomplete", "translation_stage_required", "control_chain_invalid", "control_chain_unsupported", "quality_paused", "control_lock_held", "semantic_stage_loader_unavailable"} else "rejected"
         return _response(status, error.code, message=str(error))
     except (OSError, ValueError, KeyError, TypeError):
         return _response("rejected", "filesystem_or_manifest_error")

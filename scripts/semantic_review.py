@@ -149,13 +149,14 @@ def _import(path:Path)->int:
     record=build_workflow_stage_record(job=job,stage_id=req["stage_id"],stage_type="semantic_import",request=req,inputs=inputs,outputs=outputs)
     created=commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job,req["stage_id"]),record=record,output_bytes=out)
     return _response("complete","imported" if created else "idempotent",[*out,"stage-manifest.json"])
-def load_semantic_stage(stage_manifest_path:Path,*,allow_controlled_test:bool=False)->dict[str,Any]:
+def load_semantic_stage(stage_manifest_path:Path,*,allow_controlled_test:bool=False,
+                       quality_purpose:str="ordinary_consume")->dict[str,Any]:
     stage=validate_workflow_stage(stage_manifest_path,expected_stage_type="semantic_import",allow_controlled_test=allow_controlled_test)
     roles={x["role"]:Path(x["path"]) for x in stage["manifest"]["inputs"]}
     taskstage=validate_workflow_stage(roles["task_stage_manifest"],expected_stage_type="semantic_export",allow_controlled_test=allow_controlled_test)
     task=load_json(taskstage["output_paths"]["task.json"]); validate_workflow_document(task,"semantic_review_task")
     if Path(task["articles_stage_manifest_path"]).resolve()!=roles["articles_stage_manifest"].resolve(): raise WorkflowError("semantic_report_mismatch","Semantic import is bound to a different articles stage than its task.")
-    current=load_articles_stage(Path(task["articles_stage_manifest_path"]),allow_controlled_test=allow_controlled_test)
+    current=load_articles_stage(Path(task["articles_stage_manifest_path"]),allow_controlled_test=allow_controlled_test,quality_purpose=quality_purpose)
     _assert_job_identity(stage["job"],current); _assert_task_identity(task,stage["job"],current)
     byid={b["block_id"]:b for b in current["blocks"]}; translations=current["translations"]
     def current_block(bid:str)->dict[str,Any]:
@@ -186,7 +187,7 @@ def main(argv:list[str]|None=None)->int:
         path=resolve_local_path(str(a.request if a.request.is_absolute() else Path.cwd()/a.request),require_exists=True)
         return _export(path) if a.command=="export" else _import(path)
     except WorkflowError as e:
-        return _response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","articles_recomputation_mismatch","attempt_conflict","attempt_record_invalid"} else "blocked" if e.code in {"controlled_test_forbidden","control_chain_invalid","control_chain_unsupported","source_evidence_unknown","waiting_model"} else "rejected",e.code,message=str(e))
+        return _response("conflict" if e.code in {"stage_conflict","stage_input_changed","stale_task","articles_recomputation_mismatch","attempt_conflict","attempt_record_invalid"} else "blocked" if e.code in {"controlled_test_forbidden","control_chain_invalid","control_chain_unsupported","quality_paused","control_lock_held","source_evidence_unknown","waiting_model"} else "rejected",e.code,message=str(e))
     except ContractError as e: return _response("rejected",e.code,message=str(e))
     except (OSError,ValueError,KeyError,TypeError): return _response("rejected","filesystem_or_manifest_error")
 if __name__=="__main__": raise SystemExit(main())
