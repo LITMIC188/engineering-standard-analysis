@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/historical_mapping.schema.json",
+  "title": "Explicit mapping for historical open facts",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "batch_id", "open_fact_mappings"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "batch_id": {"type": "string", "minLength": 1},
+    "open_fact_mappings": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["fact_id", "disposition", "follow_up_evidence"], "properties": {"fact_id": {"type": "string", "minLength": 1}, "disposition": {"enum": ["retain_open", "resolved_by_follow_up"]}, "follow_up_evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}}}}
+  },
+  "$defs": {"evidence": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+}

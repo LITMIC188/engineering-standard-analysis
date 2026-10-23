@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/historical_batch.schema.json",
+  "title": "Historical batch evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "batch_id", "standard_id", "edition", "source_sha256", "source_evidence", "counts", "batch_acceptance", "machine_check", "open_facts", "professional_review"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "batch_id": {"type": "string", "minLength": 1},
+    "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_evidence": {"$ref": "#/$defs/evidence"},
+    "counts": {"type": "object", "additionalProperties": false, "required": ["translation_blocks", "requirements"], "properties": {"translation_blocks": {"type": "integer", "minimum": 0}, "requirements": {"type": "integer", "minimum": 0}}},
+    "batch_acceptance": {"type": "object", "additionalProperties": false, "required": ["status", "evidence"], "properties": {"status": {"enum": ["accepted", "pending"]}, "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}}},
+    "machine_check": {"type": "object", "additionalProperties": false, "required": ["status", "evidence"], "properties": {"status": {"enum": ["passed", "pending", "not_performed"]}, "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}}},
+    "open_facts": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["fact_id", "text", "evidence"], "properties": {"fact_id": {"type": "string", "minLength": 1}, "text": {"type": "string", "minLength": 1}, "evidence": {"$ref": "#/$defs/evidence"}}}},
+    "professional_review": {"type": "object", "additionalProperties": false, "required": ["status", "evidence"], "properties": {"status": {"enum": ["signed", "not_signed", "not_performed"]}, "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}}}
+  },
+  "$defs": {
+    "evidence": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}
+  }
+}

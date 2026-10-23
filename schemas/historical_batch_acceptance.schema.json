@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/historical_batch_acceptance.schema.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "batch_id", "source_sha256", "input_kind", "evidence_kind", "test_only", "claimed_status", "status", "counts", "evidence"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "batch_id": {"type": "string"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "input_kind": {"enum": ["synthetic", "user_provided"]}, "evidence_kind": {"enum": ["test_only", "actual"]}, "test_only": {"type": "boolean"},
+    "claimed_status": {"enum": ["accepted", "pending"]}, "status": {"enum": ["accepted", "pending"]},
+    "counts": {"type": "object", "additionalProperties": false, "required": ["translation_blocks", "requirements"], "properties": {"translation_blocks": {"type": "integer", "minimum": 0}, "requirements": {"type": "integer", "minimum": 0}}},
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
+  },
+  "$defs": {"evidence": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+}
