@@ -192,6 +192,74 @@ def _frozen_documents(samples: dict[str, Any], annotations: dict[str, Any], test
     return {"answers.json": answer_doc, "blind-input.json": blind, "goldset-manifest.json": manifest}
 
 
+def load_goldset_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
+    """Typed consumer that reconstructs each goldset stage from its bound inputs."""
+    stage = validate_workflow_stage(stage_manifest_path, allow_controlled_test=allow_controlled_test)
+    kind = stage["manifest"]["stage_type"]
+    roles = {item["role"]: item["path"] for item in stage["manifest"]["inputs"]}
+    if kind == "goldset_export":
+        if set(roles) != {"requirements_stage_manifest", "semantic_stage_manifest"}:
+            raise WorkflowError("goldset_lineage_invalid", "Goldset export must bind exactly its typed requirement and semantic stages.")
+        req_stage = load_requirements_stage(Path(roles["requirements_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        sem_stage = load_semantic_stage(Path(roles["semantic_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        samples = _build_samples(stage["job"], req_stage, sem_stage)
+        task = {"schema_version": "1.0", "samples_sha256": _sha(canonical_json(samples)),
+            "samples": [{k: v for k, v in item.items() if k != "uncertain"} for item in samples["samples"]],
+            "categories": list(CATEGORIES), "instructions": "Review each exact source/translation span; record expected findings or mark uncertain."}
+        preview = "# Goldset annotation task\n\n" + "\n".join(
+            f"- {item['sample_id']} [{item['category']}] source={item['source_span']['quote']!r}; translation={item['translation_span']['quote']!r}"
+            for item in samples["samples"]) + "\n"
+        validate_workflow_document(task, "goldset_annotation_task")
+        if (load_workflow_request(stage["output_paths"]["samples.json"], "goldset_samples") != samples or
+                load_workflow_request(stage["output_paths"]["annotation-task.json"], "goldset_annotation_task") != task or
+                stage["output_paths"]["preview.md"].read_text(encoding="utf-8") != preview):
+            raise WorkflowError("goldset_recomputation_mismatch", "Exported samples, task or preview differ from typed upstream evidence.")
+        return {"stage": stage, "samples": samples, "annotation_task": task, "input_kind": samples["input_kind"],
+            "execution_kind": samples["execution_kind"], "test_only": samples["test_only"],
+            "evidence_kind": samples["evidence_kind"]}
+    if kind == "goldset_freeze":
+        if set(roles) != {"export_stage_manifest", "annotations", "freeze_request"}:
+            raise WorkflowError("goldset_lineage_invalid", "Goldset freeze must bind its export, user annotations and freeze request.")
+        exported = load_goldset_stage(Path(roles["export_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        request = load_workflow_request(resolve_local_path(roles["freeze_request"], require_exists=True), "goldset_freeze_request")
+        annotations = load_workflow_request(resolve_local_path(roles["annotations"], require_exists=True), "goldset_annotations")
+        documents = _frozen_documents(exported["samples"], annotations, request["test_only"], request["task_id"],
+            request["expected_producer"], request["allow_controlled_test"])
+        for name, document in documents.items():
+            validate_workflow_document(document, {"answers.json": "goldset_answers", "blind-input.json": "goldset_blind_input",
+                "goldset-manifest.json": "goldset_manifest"}[name])
+            if stage["output_paths"][name].read_bytes() != canonical_json(document):
+                raise WorkflowError("frozen_goldset_changed", "Frozen goldset differs from the export, annotation or freeze request.")
+        return {"stage": stage, **documents, "samples": exported["samples"],
+            "input_kind": exported["input_kind"], "execution_kind": documents["blind-input.json"]["execution_kind"],
+            "test_only": documents["goldset-manifest.json"]["test_only"],
+            "evidence_kind": documents["goldset-manifest.json"]["evidence_kind"]}
+    if kind == "goldset_evaluate":
+        if set(roles) != {"freeze_stage_manifest", "result"}:
+            raise WorkflowError("goldset_lineage_invalid", "Goldset evaluation must bind exactly its frozen goldset and model result.")
+        frozen = load_goldset_stage(Path(roles["freeze_stage_manifest"]), allow_controlled_test=allow_controlled_test)
+        blind = frozen["blind-input.json"]
+        result = load_workflow_request(resolve_local_path(roles["result"], require_exists=True), "goldset_result")
+        if result["task_id"] != blind["task_id"] or result["task_kind"] != "semantic_review":
+            raise WorkflowError("evaluation_task_mismatch", "Model result does not belong to this frozen blind task.")
+        has_trace = validate_task_execution(blind, result, None)
+        score = score_goldset_results(blind["samples"], frozen["answers.json"]["answers"],
+            result["result"]["samples"], execution_evidence=has_trace)
+        report = {"schema_version": "1.0", **score, "execution_evidence": "bound" if has_trace else "missing",
+            "test_only": bool(blind["test_only"] or result["producer"]["execution_kind"] == "controlled_test"),
+            "input_kind": blind["input_kind"], "source_execution_kind": blind["source_execution_kind"],
+            "model_execution_kind": result["producer"]["execution_kind"],
+            "execution_kind": "controlled_test" if "controlled_test" in {blind["execution_kind"], result["producer"]["execution_kind"]} else "codex_task",
+            "evidence_kind": "test_only" if blind["test_only"] or result["producer"]["execution_kind"] == "controlled_test" else "actual"}
+        validate_workflow_document(report, "goldset_evaluation_report")
+        saved = load_workflow_request(stage["output_paths"]["evaluation-report.json"], "goldset_evaluation_report")
+        if saved != report:
+            raise WorkflowError("evaluation_recomputation_mismatch", "Evaluation report differs from frozen answers, blind task and bound result.")
+        return {"stage": stage, "report": report, "samples": blind["samples"], "input_kind": report["input_kind"],
+            "execution_kind": report["execution_kind"], "test_only": report["test_only"], "evidence_kind": report["evidence_kind"]}
+    raise WorkflowError("goldset_stage_type_invalid", "Stage is not a goldset export, freeze or evaluation stage.")
+
+
 def score_goldset_results(samples: list[dict[str, Any]], answers: list[dict[str, Any]],
                           predictions: list[dict[str, Any]], *, execution_evidence: bool) -> dict[str, Any]:
     """Score exact sample/category/span matches while excluding uncertain samples completely."""
@@ -228,7 +296,9 @@ def score_goldset_results(samples: list[dict[str, Any]], answers: list[dict[str,
                     bucket["TP"] += 1
                 else:
                     bucket["FN"] += 1
-                    bucket["missed_finding_ids"].append("MISS-" + _sha(canonical_json({"sample_id": sample_id, "finding": finding}))[:20])
+                    missed = {"sample_id": sample_id, "finding": {"category": finding[0],
+                        "source_span": json.loads(finding[1]), "translation_span": json.loads(finding[2])}}
+                    bucket["missed_finding_ids"].append("MISS-" + _sha(canonical_json(missed))[:20])
             for finding in predicted - expected_set:
                 if finding[0] in per_category:
                     per_category[finding[0]]["FP"] += 1
@@ -266,6 +336,8 @@ def _export(request_path: Path) -> int:
     outputs = [{"path": name, "sha256": _sha(value)} for name, value in sorted(out.items())]
     record = build_workflow_stage_record(job=job, stage_id=stage_id, stage_type="goldset_export", request=req, inputs=inputs, outputs=outputs)
     made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, stage_id), record=record, output_bytes=out)
+    load_goldset_stage(resolve_workflow_stage_directory(job, stage_id) / "stage-manifest.json",
+        allow_controlled_test=req["allow_controlled_test"])
     return _response("complete", "exported" if made else "idempotent", [*out, "stage-manifest.json"])
 
 
@@ -288,6 +360,20 @@ def _freeze(request_path: Path) -> int:
     annotations = load_workflow_request(annotation_path, "goldset_annotations")
     documents = _frozen_documents(samples, annotations, req["test_only"], req["task_id"],
         req["expected_producer"], req["allow_controlled_test"])
+    for prior_path in (job["job_dir"] / "workflow-stages").glob("*/stage-manifest.json"):
+        if prior_path.parent.name == req["stage_id"]:
+            continue
+        try:
+            prior_record = load_json(prior_path)
+        except (OSError, ValueError, ContractError):
+            continue
+        if prior_record.get("stage_type") != "goldset_freeze":
+            continue
+        prior = validate_workflow_stage(prior_path, expected_stage_type="goldset_freeze",
+            allow_controlled_test=req["allow_controlled_test"])
+        prior_blind = load_workflow_request(prior["output_paths"]["blind-input.json"], "goldset_blind_input")
+        if prior_blind["task_id"] == req["task_id"]:
+            raise WorkflowError("goldset_task_replay", "A blind task_id can be frozen only once; use a new task_id after a new export.")
     answer_doc, blind, manifest = documents["answers.json"], documents["blind-input.json"], documents["goldset-manifest.json"]
     for name, value in (("goldset_answers", answer_doc), ("goldset_blind_input", blind), ("goldset_manifest", manifest)):
         validate_workflow_document(value, name)
@@ -298,6 +384,8 @@ def _freeze(request_path: Path) -> int:
     record = build_workflow_stage_record(job=job, stage_id=req["stage_id"], stage_type="goldset_freeze", request=req,
         inputs=inputs, outputs=[{"path": name, "sha256": _sha(value)} for name, value in sorted(out.items())])
     made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, req["stage_id"]), record=record, output_bytes=out)
+    load_goldset_stage(resolve_workflow_stage_directory(job, req["stage_id"]) / "stage-manifest.json",
+        allow_controlled_test=req["allow_controlled_test"])
     return _response("complete", "frozen_test_only" if req["test_only"] else "human_confirmed", [*out, "stage-manifest.json"])
 
 
@@ -344,6 +432,21 @@ def _evaluate(request_path: Path) -> int:
     result = load_workflow_request(result_path, "goldset_result")
     if result["task_id"] != task["task_id"] or result["task_kind"] != "semantic_review":
         raise WorkflowError("evaluation_task_mismatch", "Model result must match the exported semantic task.")
+    for prior_path in (job["job_dir"] / "workflow-stages").glob("*/stage-manifest.json"):
+        if prior_path.parent.name == req["stage_id"]:
+            continue
+        try:
+            prior_record = load_json(prior_path)
+        except (OSError, ValueError, ContractError):
+            continue
+        if prior_record.get("stage_type") != "goldset_evaluate":
+            continue
+        prior = validate_workflow_stage(prior_path, expected_stage_type="goldset_evaluate",
+            allow_controlled_test=req["allow_controlled_test"])
+        prior_roles = {item["role"]: item["path"] for item in prior["manifest"]["inputs"]}
+        prior_result = load_workflow_request(resolve_local_path(prior_roles["result"], require_exists=True), "goldset_result")
+        if prior_result["task_id"] == result["task_id"]:
+            raise WorkflowError("goldset_task_replay", "A blind task result can be evaluated only once; export a new task for a new run.")
     has_trace = validate_task_execution(task, result, None)
     task_samples = {sample["sample_id"]: sample for sample in task["samples"]}
     for sample in blind["samples"]:
@@ -364,6 +467,8 @@ def _evaluate(request_path: Path) -> int:
     record = build_workflow_stage_record(job=job, stage_id=req["stage_id"], stage_type="goldset_evaluate", request=req,
         inputs=inputs, outputs=[{"path": name, "sha256": _sha(value)} for name, value in out.items()])
     made = commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job, req["stage_id"]), record=record, output_bytes=out)
+    load_goldset_stage(resolve_workflow_stage_directory(job, req["stage_id"]) / "stage-manifest.json",
+        allow_controlled_test=req["allow_controlled_test"])
     return _response("complete", "evaluated" if score["status"] == "scored" else "insufficient_evidence", [*out, "stage-manifest.json"])
 
 
@@ -379,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
         path = resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd() / args.request), require_exists=True)
         return {"export": _export, "freeze": _freeze, "evaluate": _evaluate}[args.command](path)
     except WorkflowError as error:
-        return _response("conflict" if error.code in {"stage_conflict", "stage_input_changed", "stale_task", "frozen_goldset_changed"} else "blocked" if error.code in {"controlled_test_forbidden", "goldset_samples_empty"} else "rejected", error.code)
+        return _response("conflict" if error.code in {"stage_conflict", "stage_input_changed", "stale_task", "frozen_goldset_changed", "goldset_task_replay"} else "blocked" if error.code in {"controlled_test_forbidden", "goldset_samples_empty"} else "rejected", error.code)
     except ContractError as error:
         return _response("rejected", error.code)
     except (OSError, ValueError, KeyError, TypeError):
