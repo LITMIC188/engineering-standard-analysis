@@ -1,6 +1,516 @@
 {
-  "$schema":"https://json-schema.org/draft/2020-12/schema",
-  "type":"object","additionalProperties":false,
-  "required":["schema_version","source_identity","packages","conflicts","input_kind","execution_kind","test_only"],
-  "properties":{"schema_version":{"const":"1.0"},"source_identity":{"type":"object"},"packages":{"type":"array","items":{"type":"object","required":["stable_id","topic","item_ids","requirement_ids","package_version"],"properties":{"stable_id":{"type":"string"},"topic":{"type":"string"},"item_ids":{"type":"array","items":{"type":"string"},"uniqueItems":true},"requirement_ids":{"type":"array","items":{"type":"string"},"uniqueItems":true},"package_version":{"type":"string"}},"additionalProperties":false}},"conflicts":{"type":"array"},"input_kind":{"enum":["synthetic","user_provided"]},"execution_kind":{"enum":["actual_local","controlled_test"]},"test_only":{"type":"boolean"}}
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "source_identity",
+    "packages",
+    "exceptions",
+    "quality_epoch",
+    "conflicts",
+    "input_kind",
+    "execution_kind",
+    "test_only"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "source_identity": {
+      "type": "object",
+      "required": [
+        "input_identity",
+        "source_sha256",
+        "standard_id",
+        "edition"
+      ],
+      "properties": {
+        "input_identity": {
+          "type": "string"
+        },
+        "source_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "standard_id": {
+          "type": "string"
+        },
+        "edition": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stable_id",
+          "topic",
+          "item_ids",
+          "requirement_ids",
+          "items",
+          "exceptions",
+          "package_version",
+          "quality_epoch"
+        ],
+        "properties": {
+          "stable_id": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "item_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "requirement_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/item"
+            }
+          },
+          "exceptions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/exception"
+            }
+          },
+          "package_version": {
+            "type": "string"
+          },
+          "quality_epoch": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exception"
+      }
+    },
+    "quality_epoch": {
+      "$ref": "#/$defs/sha256"
+    },
+    "conflicts": {
+      "type": "array"
+    },
+    "input_kind": {
+      "enum": [
+        "synthetic",
+        "user_provided"
+      ]
+    },
+    "execution_kind": {
+      "enum": [
+        "actual_local",
+        "controlled_test"
+      ]
+    },
+    "test_only": {
+      "type": "boolean"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "executionKinds": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "actual_local",
+          "controlled_test"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "item_id",
+        "requirement_ids",
+        "content",
+        "content_sha256",
+        "evidence_refs"
+      ],
+      "properties": {
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "requirement_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "content": {
+          "$ref": "#/$defs/itemContent"
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "evidence_refs": {
+          "$ref": "#/$defs/evidenceRefs"
+        }
+      }
+    },
+    "itemContent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "item_id",
+        "test_item_ids",
+        "requirement_ids",
+        "requirements",
+        "source_identity",
+        "source_blocks",
+        "related_checks",
+        "evidence_hashes"
+      ],
+      "properties": {
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "test_item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "requirement_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "requirements": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "requirement_id",
+              "summary",
+              "requirement_level",
+              "applicability",
+              "fields",
+              "risk_tier",
+              "rationale",
+              "source_spans",
+              "source_status",
+              "test_item_ids"
+            ],
+            "properties": {
+              "requirement_id": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "requirement_level": {
+                "type": "string"
+              },
+              "applicability": {
+                "type": "string"
+              },
+              "fields": {
+                "type": "array"
+              },
+              "risk_tier": {
+                "type": "string"
+              },
+              "rationale": {
+                "type": "string"
+              },
+              "source_spans": {
+                "type": "array"
+              },
+              "source_status": {
+                "type": "string"
+              },
+              "test_item_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "source_identity": {
+          "type": "object",
+          "required": [
+            "input_identity",
+            "source_sha256",
+            "standard_id",
+            "edition"
+          ],
+          "properties": {
+            "input_identity": {
+              "type": "string"
+            },
+            "source_sha256": {
+              "$ref": "#/$defs/sha256"
+            },
+            "standard_id": {
+              "type": "string"
+            },
+            "edition": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
+        },
+        "source_blocks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "block_id",
+              "source_content_sha256",
+              "source_metadata",
+              "source_mode"
+            ],
+            "properties": {
+              "block_id": {
+                "type": "string"
+              },
+              "source_content_sha256": {
+                "$ref": "#/$defs/sha256"
+              },
+              "source_metadata": {
+                "type": "object"
+              },
+              "source_mode": {
+                "enum": [
+                  "ready",
+                  "pending_review"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "related_checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "status",
+              "results",
+              "cards",
+              "unresolved_block_ids"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "semantic",
+                  "reference"
+                ]
+              },
+              "status": {
+                "type": "string"
+              },
+              "results": {
+                "type": "array"
+              },
+              "cards": {
+                "type": "array"
+              },
+              "unresolved_block_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "execution_kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "evidence_kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "test_only": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "evidence_hashes": {
+          "$ref": "#/$defs/evidenceHashes"
+        }
+      }
+    },
+    "evidenceHashes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/sha256"
+      },
+      "uniqueItems": true
+    },
+    "evidenceRefs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "sha256"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "exception": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "exception_id",
+        "type",
+        "details",
+        "affected_item_ids",
+        "affected_requirement_ids",
+        "status",
+        "evidence_refs",
+        "content_sha256"
+      ],
+      "properties": {
+        "exception_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "details": {
+          "type": "object"
+        },
+        "affected_item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "affected_requirement_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "status": {
+          "enum": [
+            "open",
+            "not_executed",
+            "conflict",
+            "unresolved"
+          ]
+        },
+        "evidence_refs": {
+          "$ref": "#/$defs/evidenceRefs"
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "package": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "stable_id",
+        "package_version",
+        "topic",
+        "item_ids",
+        "requirement_ids",
+        "items",
+        "exceptions",
+        "quality_epoch"
+      ],
+      "properties": {
+        "stable_id": {
+          "type": "string"
+        },
+        "package_version": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "item_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "requirement_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "exceptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exception"
+          }
+        },
+        "quality_epoch": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    }
+  }
 }

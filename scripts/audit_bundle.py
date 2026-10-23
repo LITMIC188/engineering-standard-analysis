@@ -6,7 +6,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Sequence
 
 from draft_articles import load_articles_stage
 from job_contract import ContractError, canonical_json, hash_file, is_link_or_reparse, is_within, load_json, resolve_local_path
@@ -69,6 +69,14 @@ def _same_source_block(left:dict[str,Any], right:dict[str,Any])->bool:
         canonical_json(left.get("source"))==canonical_json(right.get("source")))
 
 
+def _exception(exception_type:str, *, details:dict[str,Any], item_ids:Sequence[str], requirement_ids:Sequence[str],
+               status:str, evidence_hashes:list[str]) -> dict[str,Any]:
+    scope={"type":exception_type,"details":details,"affected_item_ids":sorted(set(item_ids)),
+        "affected_requirement_ids":sorted(set(requirement_ids)),"status":status,
+        "evidence_refs":[{"kind":"bundle_dependency","sha256":digest} for digest in sorted(set(evidence_hashes))]}
+    return {"exception_id":"EXC-"+_sha(scope)[:24],**scope,"content_sha256":_sha(scope)}
+
+
 def _frontmatter(values: dict[str, Any]) -> str:
     lines = ["---"]
     for key, value in values.items():
@@ -84,7 +92,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
                    sampling: dict[str, Any], optional_reports: list[dict[str, Any]],
                    evidence_hashes: list[str], page_images: dict[int,str] | None = None,
                    attachments: list[dict[str,str]] | None = None,
-                   source_blocks: dict[str,dict[str,Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+                   source_blocks: dict[str,dict[str,Any]] | None = None,
+                   quality_epoch: str | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
     manifest = job["manifest"]
     raw_rows = [row for loaded in requirements for row in loaded["requirements"]["requirements"]]
     grouped: dict[str,list[dict[str,Any]]]={}
@@ -95,7 +104,9 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
         distinct={canonical_json(item) for item in duplicates}
         if len(distinct)>1:
             conflicts.append({"identity":requirement_id,"reason":"same_identity_different_content",
-                "content_hashes":sorted(_sha(item) for item in duplicates)})
+                "content_hashes":sorted(_sha(item) for item in duplicates),
+                "affected_item_ids":sorted({item_id for row in duplicates for item_id in row["test_item_ids"]}),
+                "affected_requirement_ids":[requirement_id]})
         else: req_rows.append(duplicates[0])
     item_owners: dict[str,dict[str,Any]]={}
     for row in req_rows:
@@ -104,7 +115,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     ambiguous_items={item_id:owners for item_id,owners in item_owners.items() if len(owners)>1}
     for item_id,owners in sorted(ambiguous_items.items()):
         conflicts.append({"identity":item_id,"reason":"test_item_id_ambiguous_requirement",
-            "content_hashes":sorted(_sha({"requirement_id":req_id,"requirement":row}) for req_id,row in owners.items())})
+            "content_hashes":sorted(_sha({"requirement_id":req_id,"requirement":row}) for req_id,row in owners.items()),
+            "affected_item_ids":[item_id],"affected_requirement_ids":sorted(owners)})
     if ambiguous_items:
         req_rows=[row for row in req_rows if not set(row["test_item_ids"]).intersection(ambiguous_items)]
     by_topic: dict[str, list[dict[str, Any]]] = {}
@@ -117,6 +129,17 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     page_images=page_images or {}
     attachments=attachments or []
     block_map: dict[str,dict[str,Any]]={block["block_id"]:block for block in articles["blocks"]}
+    typed_source_modes:dict[str,str]={}
+    for loaded in requirements:
+        mode=loaded["requirements"].get("source_mode")
+        if mode not in {"ready","pending_review"}:
+            raise WorkflowError("requirements_source_scope_missing","Typed requirements are missing their validated source_mode.")
+        for row in loaded["requirements"]["requirements"]:
+            block_id=row["block_id"]
+            previous_mode=typed_source_modes.get(block_id)
+            if previous_mode is not None and previous_mode!=mode:
+                raise WorkflowError("source_block_identity_conflict","The same source block is bound to inconsistent source modes.")
+            typed_source_modes[block_id]=mode
     for block_id,block in (source_blocks or {}).items():
         if block_id in block_map and not _same_source_block(block_map[block_id],block):
             raise WorkflowError("source_block_identity_conflict","A requirements source block differs from the ordinary articles block with the same ID.")
@@ -165,30 +188,151 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     execution_kind="controlled_test" if "controlled_test" in execution_kinds else "actual_local"
     source_id = {"input_identity":manifest["input_identity"], "source_sha256":manifest["source_sha256"],
                  "standard_id":manifest["standard_id"], "edition":manifest["edition"]}
+    if not isinstance(quality_epoch,str) or not quality_epoch:
+        raise WorkflowError("quality_epoch_invalid","A current ordinary-consumption quality epoch is required for bundle staging.")
+    global_exceptions=[]
+    for conflict in conflicts:
+        global_exceptions.append(_exception("identity_conflict",details=conflict,
+            item_ids=conflict["affected_item_ids"],requirement_ids=conflict["affected_requirement_ids"],
+            status="conflict",evidence_hashes=list(conflict["content_hashes"])))
     for topic, rows in sorted(by_topic.items()):
         item_ids = sorted({item_id for row in rows for item_id in row["test_item_ids"]})
         requirement_ids = sorted(row["requirement_id"] for row in rows)
         stable_id = "PKG-" + _sha({"source_identity":source_id, "topic":topic, "item_ids":item_ids})[:24]
-        current_content = [{"requirement":row, "source_sha256":manifest["source_sha256"]} for row in sorted(rows,key=lambda r:r["requirement_id"])]
-        version = "v-" + _sha({"items":current_content, "evidence":sorted(evidence_hashes +
-            [sampling["plan"]["population_sha256"], _sha(articles["report"])])})[:32]
         related=[report for report in optional_reports if report.get("affected_package_ids") is None or
                  stable_id in report.get("affected_package_ids",[]) or topic in report.get("affected_package_ids",[])]
         semantic_reports=[report for report in related if report.get("_check_kind")=="semantic"]
         reference_reports=[report for report in related if report.get("_check_kind")=="reference"]
+        items=[]
+        for item_id in item_ids:
+            item_rows=sorted((row for row in rows if item_id in row["test_item_ids"]),key=lambda row:row["requirement_id"])
+            block_ids=sorted({span["block_id"] for row in item_rows for span in row["source_spans"]})
+            source_evidence=[]
+            for block_id in block_ids:
+                source_block=block_map.get(block_id)
+                if source_block is None:
+                    raise WorkflowError("item_source_locator_missing","A test item references a source block without verified source metadata.")
+                source_mode=typed_source_modes.get(block_id)
+                if source_mode not in {"ready","pending_review"}:
+                    raise WorkflowError("requirements_source_scope_missing","A source block has no typed requirements source_mode.")
+                source_evidence.append({"block_id":block_id,"source_content_sha256":hashlib.sha256(
+                    source_block["original_text"].encode("utf-8")).hexdigest(),
+                    "source_metadata":source_block["source"],"source_mode":source_mode})
+            item_requirement_ids=sorted(row["requirement_id"] for row in item_rows)
+            item_requirement_content=[{key:value for key,value in row.items() if key!="task_id"} for row in item_rows]
+            item_checks: list[dict[str, Any]]=[]
+            for check_kind in ("semantic","reference"):
+                check_reports=[report for report in related if report["_check_kind"]==check_kind]
+                if not check_reports:
+                    item_checks.append({"kind":check_kind,"status":"not_executed","results":[],"cards":[],"unresolved_block_ids":[]})
+                    continue
+                for check_report in check_reports:
+                    item_block_set=set(block_ids)
+                    scoped_cards=[]
+                    for card in check_report.get("_cards",[]):
+                        card_blocks=set(card.get("block_ids",[card.get("block_id")] if card.get("block_id") else []))
+                        card_requirements=set(card.get("affected_requirement_ids",[]))
+                        if (item_block_set.intersection(card_blocks) or set(item_requirement_ids).intersection(card_requirements)
+                                or not card_blocks and not card_requirements):
+                            scoped_cards.append(card)
+                    unresolved=sorted(item_block_set.intersection(check_report.get("_unresolved_block_ids",[])))
+                    check_results=[result for result in check_report.get("blocks",[]) if result.get("block_id") in item_block_set]
+                    if check_kind=="reference":
+                        check_results=[result for result in check_report.get("references",[]) if
+                            set(result.get("affected_requirement_ids",[])).intersection(item_requirement_ids) or
+                            not result.get("affected_requirement_ids")]
+                    check_projection={"kind":check_kind,"status":check_report.get("status","pending_review"),
+                        "execution_kind":check_report.get("execution_kind"),"evidence_kind":check_report.get("evidence_kind"),
+                        "test_only":check_report.get("test_only"),"results":check_results,"cards":scoped_cards,
+                        "unresolved_block_ids":unresolved}
+                    item_checks.append(check_projection)
+            row_hashes=[_sha({"requirement_id":row["requirement_id"],"content":row}) for row in item_requirement_content]
+            related_hashes=[_sha(check) for check in item_checks]
+            source_hashes=[source["source_content_sha256"] for source in source_evidence]
+            scoped_hashes=sorted(set(row_hashes+source_hashes+related_hashes))
+            content={"item_id":item_id,"test_item_ids":[item_id],"requirement_ids":item_requirement_ids,
+                "requirements":item_requirement_content,"source_identity":source_id,"source_blocks":source_evidence,
+                "related_checks":item_checks,"evidence_hashes":scoped_hashes}
+            items.append({"item_id":item_id,"requirement_ids":content["requirement_ids"],"content":content,
+                "content_sha256":_sha(content),"evidence_refs":[{"kind":"typed_item_evidence","sha256":digest}
+                    for digest in scoped_hashes]})
+        current_content = [{"requirement":row, "source_sha256":manifest["source_sha256"]} for row in sorted(rows,key=lambda r:r["requirement_id"])]
+        version = "v-" + _sha({"items":current_content, "item_hashes":[item["content_sha256"] for item in items],
+            "quality_epoch":quality_epoch,"evidence":sorted(evidence_hashes +
+            [sampling["plan"]["population_sha256"], _sha(articles["report"])])})[:32]
         item_block_ids={row["block_id"] for row in rows}
         semantic_open=any(item_block_ids.intersection(report.get("_unresolved_block_ids",[])) or
             any(item_block_ids.intersection({card.get("block_id")} if card.get("block_id") else set())
                 for card in report.get("_cards",[])) for report in semantic_reports)
-        item_requirement_ids={row["requirement_id"] for row in rows}
+        package_requirement_id_set={row["requirement_id"] for row in rows}
         reference_open=any(any(card.get("status") not in {"resolved","closed"} and
             (item_block_ids.intersection(card.get("block_ids",[])) or
-             item_requirement_ids.intersection(card.get("affected_requirement_ids",[])))
+             package_requirement_id_set.intersection(card.get("affected_requirement_ids",[])))
             for card in report.get("_cards",[])) for report in reference_reports)
         card_ids=[_sha({"kind":report["_check_kind"],"card":card})[:24] for report in related for card in report.get("_cards",[])
             if item_block_ids.intersection(card.get("block_ids",[card.get("block_id")] if card.get("block_id") else [])) or
-               item_requirement_ids.intersection(card.get("affected_requirement_ids",[]))]
+               package_requirement_id_set.intersection(card.get("affected_requirement_ids",[]))]
+        package_exceptions=[]
+        for row in rows:
+            row_items=sorted(row["test_item_ids"])
+            row_evidence_hashes=[_sha({"requirement_id":row["requirement_id"],"content":row})]
+            source_locators=[]
+            for span in row["source_spans"]:
+                source_block=block_map.get(span["block_id"])
+                if source_block is not None:
+                    source_digest=hashlib.sha256(source_block["original_text"].encode("utf-8")).hexdigest()
+                    row_evidence_hashes.append(source_digest)
+                    source_locators.append({**span,"source_metadata":source_block["source"],
+                        "source_content_sha256":source_digest,"source_mode":typed_source_modes.get(span["block_id"])})
+            review_details={"requirement":row,"source_locators":source_locators}
+            if row["applicability"]=="unknown":
+                package_exceptions.append(_exception("applicability_unknown",details={**review_details,
+                    "required_review_category":"engineering_applicability_review"},
+                    item_ids=row_items,requirement_ids=[row["requirement_id"]],status="open",evidence_hashes=row_evidence_hashes))
+            if row["source_status"]!="ready_for_draft":
+                category="source_pending_review" if row["source_status"]=="source_pending_review" else "source_scope_unresolved"
+                package_exceptions.append(_exception(category,details={**review_details,
+                    "required_review_category":"source_review"},item_ids=row_items,
+                    requirement_ids=[row["requirement_id"]],status="open",evidence_hashes=row_evidence_hashes))
+        for report_doc in related:
+            kind=report_doc["_check_kind"]
+            for card in report_doc.get("_cards",[]):
+                card_block_ids=set(card.get("block_ids",[card.get("block_id")] if card.get("block_id") else []))
+                card_requirement_ids=set(card.get("affected_requirement_ids",[]))
+                covered_items=[item["item_id"] for item in items if
+                    set(item["requirement_ids"]).intersection(card_requirement_ids) or
+                    set(span["block_id"] for req in rows if req["requirement_id"] in item["requirement_ids"] for span in req["source_spans"]).intersection(card_block_ids)]
+                unknown_scope=not card_block_ids and not card_requirement_ids
+                if not covered_items and unknown_scope:
+                    covered_items=item_ids
+                if covered_items:
+                    package_exceptions.append(_exception(f"{kind}_card",details={"card":card},item_ids=covered_items,
+                        requirement_ids=sorted(package_requirement_id_set.intersection(card_requirement_ids)) or (requirement_ids if unknown_scope else []),
+                        status="open",evidence_hashes=[_sha({"kind":kind,"card":card})]))
+            unresolved_blocks=set(report_doc.get("_unresolved_block_ids",[]))
+            if unresolved_blocks:
+                unresolved_items=[item["item_id"] for item in items if
+                    any(span["block_id"] in unresolved_blocks for req in rows if req["requirement_id"] in item["requirement_ids"]
+                        for span in req["source_spans"])]
+                if unresolved_items:
+                    unresolved_requirements=sorted({row["requirement_id"] for row in rows if row["requirement_id"] in
+                        {req_id for item in items if item["item_id"] in unresolved_items for req_id in item["requirement_ids"]}})
+                else:
+                    unresolved_items=item_ids
+                    unresolved_requirements=requirement_ids
+                package_exceptions.append(_exception("semantic_unresolved",details={"unresolved_block_ids":sorted(unresolved_blocks)},
+                    item_ids=unresolved_items,requirement_ids=unresolved_requirements,status="open",
+                    evidence_hashes=[_sha({"unresolved_block_ids":sorted(unresolved_blocks)})]))
+        if not semantic_reports:
+            package_exceptions.append(_exception("semantic_not_executed",details={"check":"semantic"},
+                item_ids=item_ids,requirement_ids=requirement_ids,status="not_executed",evidence_hashes=[]))
+        if not reference_reports:
+            package_exceptions.append(_exception("reference_not_executed",details={"check":"reference"},
+                item_ids=item_ids,requirement_ids=requirement_ids,status="not_executed",evidence_hashes=[]))
+        package_exceptions=sorted(package_exceptions,key=lambda item:item["exception_id"])
+        global_exceptions.extend(package_exceptions)
         entry = {"stable_id":stable_id,"package_version":version,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,
+            "items":items,"exceptions":package_exceptions,"quality_epoch":quality_epoch,
             "source_identity":source_id,"review_status":"pending","status":"draft",
             "professional_review_status":"pending","machine_pass_is_professional_approval":False,
             "unresolved_requirements":[row["requirement_id"] for row in rows if row["applicability"] == "unknown" or row["source_status"] != "ready_for_draft"],
@@ -202,7 +346,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "model_execution_kind":sorted(model_execution_kinds),
             "evidence_kind":sorted(evidence_kinds)}
         packages.append(entry)
-        identity_entries.append({"stable_id":stable_id,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,"package_version":version})
+        identity_entries.append({"stable_id":stable_id,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,
+            "items":items,"exceptions":package_exceptions,"package_version":version,"quality_epoch":quality_epoch})
         note_path=f"staging/packages/{stable_id}/{version}.md"
         lines=[_frontmatter({"esa_doc_kind":"audit_package_draft","esa_job_id":manifest["job_id"],
             "esa_standard_id":manifest["standard_id"],"esa_edition":manifest["edition"],
@@ -264,6 +409,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     if len(conflict_lines)>2:
         files["staging/conflicts.md"]=("\n".join(conflict_lines)+"\n").encode("utf-8")
     report={"schema_version":"1.0", "job_id":manifest["job_id"], **source_id, "status":"draft_pending_review", "input_kind":input_kind,
+        "quality_epoch":quality_epoch,"exceptions":sorted(global_exceptions,key=lambda item:item["exception_id"]),
         "execution_kind":execution_kind,"test_only":test_only,"packages":packages,
         "attachments":attachments,
         "cards":staged_cards,"sampling_material":{"path":"staging/sampling-review.md","sha256":hashlib.sha256(sampling_material).hexdigest()},
@@ -275,6 +421,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
                             "reference":"not_executed" if not any(r.get("_check_kind")=="reference" for r in optional_reports) else "pending_review"},"professional_approval":False,
         "notes_created":len(packages),"unresolved_count":sum(len(p["unresolved_requirements"]) for p in packages)}
     identity_map={"schema_version":"1.0","source_identity":source_id,"packages":identity_entries,
+        "exceptions":sorted(global_exceptions,key=lambda item:item["exception_id"]),"quality_epoch":quality_epoch,
         "conflicts":conflicts,"input_kind":input_kind,"execution_kind":execution_kind,"test_only":test_only}
     try: validate_workflow_document(report,"audit_bundle_manifest")
     except WorkflowError as error:
@@ -328,36 +475,30 @@ def render(request_path: Path) -> int:
     request=load_workflow_request(request_path,"audit_bundle_request")
     manifest_path=resolve_local_path(request["manifest_path"],require_exists=True)
     job=validate_workflow_job(manifest_path)
-    assert_quality_consumable: Callable[..., str] | None
-    resolve_quality_control: Callable[..., dict[str, Any]] | None
     try:
-        from quality_control import assert_quality_consumable, resolve_quality_control
+        from quality_control import assert_quality_consumable as quality_gate, resolve_quality_control as quality_resolver
     except ImportError:
-        assert_quality_consumable=None
-        resolve_quality_control=None
-        if (job["job_dir"] / "control-events").exists():
-            raise WorkflowError("control_chain_unsupported","A control-event directory exists but the quality-control consumer API is unavailable.")
-    if assert_quality_consumable is not None:
-        try:
-            quality_epoch=assert_quality_consumable(manifest_path,stage_kind="staging")
-        except WorkflowError as gate_error:
-            if gate_error.code!="quality_paused" or resolve_quality_control is None: raise
-            control=resolve_quality_control(manifest_path,stage_kind="staging",purpose="diagnostic_recheck")
-            diagnostic={"schema_version":"1.0","job_id":job["manifest"]["job_id"],
-                "input_identity":job["manifest"]["input_identity"],"stage_id":request["stage_id"],
-                "status":"blocked","code":"quality_paused","quality_epoch":control.get("quality_epoch"),
-                "pause_events":[{"event_id":event.get("event_id"),"stage_kind":event.get("stage_kind"),
-                    "severity":event.get("severity")} for event in control.get("pause_events",[])],
-                "rendered_body_files":[],"professional_approval":False}
-            validate_workflow_document(diagnostic,"audit_bundle_diagnostic_report")
-            outputs={"diagnostic-report.json":canonical_json(diagnostic)}
-            inputs=[{"role":"job_manifest","path":str(manifest_path),"sha256":hash_file(manifest_path)}]
-            record=build_workflow_stage_record(job=job,stage_id=request["stage_id"],stage_type="audit_bundle_blocked",
-                request=request,inputs=inputs,outputs=[{"path":name,"sha256":hashlib.sha256(data).hexdigest()} for name,data in outputs.items()])
-            created=commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job,request["stage_id"]),record=record,output_bytes=outputs)
-            return _say("blocked","quality_paused",["diagnostic-report.json","stage-manifest.json"],"Resolve the quality pause and use a new stage_id after permitted recovery.")
-        if isinstance(quality_epoch,bool) or not isinstance(quality_epoch,(str,int)):
-            raise WorkflowError("control_chain_invalid","The quality-control API returned an invalid epoch.")
+        raise WorkflowError("control_chain_unsupported","The quality-control consumer API is required to bind an audit bundle to the current epoch.")
+    try:
+        quality_epoch=quality_gate(manifest_path,stage_kind="staging")
+    except WorkflowError as gate_error:
+        if gate_error.code!="quality_paused": raise
+        control=quality_resolver(manifest_path,stage_kind="staging",purpose="diagnostic_recheck")
+        diagnostic={"schema_version":"1.0","job_id":job["manifest"]["job_id"],
+            "input_identity":job["manifest"]["input_identity"],"stage_id":request["stage_id"],
+            "status":"blocked","code":"quality_paused","quality_epoch":control.get("quality_epoch"),
+            "pause_events":[{"event_id":event.get("event_id"),"stage_kind":event.get("stage_kind"),
+                "severity":event.get("severity")} for event in control.get("pause_events",[])],
+            "rendered_body_files":[],"professional_approval":False}
+        validate_workflow_document(diagnostic,"audit_bundle_diagnostic_report")
+        outputs={"diagnostic-report.json":canonical_json(diagnostic)}
+        inputs=[{"role":"job_manifest","path":str(manifest_path),"sha256":hash_file(manifest_path)}]
+        record=build_workflow_stage_record(job=job,stage_id=request["stage_id"],stage_type="audit_bundle_blocked",
+            request=request,inputs=inputs,outputs=[{"path":name,"sha256":hashlib.sha256(data).hexdigest()} for name,data in outputs.items()])
+        created=commit_workflow_stage(stage_dir=resolve_workflow_stage_directory(job,request["stage_id"]),record=record,output_bytes=outputs)
+        return _say("blocked","quality_paused",["diagnostic-report.json","stage-manifest.json"],"Resolve the quality pause and use a new stage_id after permitted recovery.")
+    if isinstance(quality_epoch,bool) or not isinstance(quality_epoch,str) or not quality_epoch:
+        raise WorkflowError("control_chain_invalid","The quality-control API returned an invalid epoch.")
     articles_path=resolve_local_path(request["articles_stage_manifest_path"],require_exists=True)
     sampling_path=resolve_local_path(request["sampling_stage_manifest_path"],require_exists=True)
     articles=load_articles_stage(articles_path,allow_controlled_test=request["allow_controlled_test"])
@@ -392,7 +533,8 @@ def render(request_path: Path) -> int:
         [*request.get("semantic_stage_manifest_paths",[]),*request.get("reference_stage_manifest_paths",[])]]
     evidence_hashes.extend(hash_file(path) for path in optional_stage_paths)
     page_images,attachments,image_bytes=_page_image_attachments(job,article_stage,requirements,source_blocks)
-    report,identity_map,output_bytes=_make_packages(job,articles,requirements,sampling,optional_reports,evidence_hashes,page_images,attachments,source_blocks)
+    report,identity_map,output_bytes=_make_packages(job,articles,requirements,sampling,optional_reports,evidence_hashes,
+        page_images,attachments,source_blocks,quality_epoch)
     output_bytes.update(image_bytes)
     if report["test_only"] and (report["input_kind"]!="synthetic" or not request["allow_controlled_test"]):
         raise WorkflowError("controlled_test_forbidden","Only explicitly authorized synthetic test evidence may be used.")
@@ -418,14 +560,16 @@ def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool 
     stage_path=resolve_local_path(str(stage_manifest_path),require_exists=True)
     manifest_path=resolve_local_path(str(stage_path.parent.parent.parent/"manifest.json"),require_exists=True)
     try:
-        from quality_control import assert_quality_consumable
+        from quality_control import assert_quality_consumable as quality_gate
     except ImportError:
-        if (manifest_path.parent/"control-events").exists():
-            raise WorkflowError("control_chain_unsupported","A control-event directory exists but the quality-control consumer API is unavailable.")
+        raise WorkflowError("control_chain_unsupported","The quality-control consumer API is required to revalidate the saved bundle epoch.")
     else:
-        assert_quality_consumable(manifest_path,stage_kind="staging")
+        current_quality_epoch=quality_gate(manifest_path,stage_kind="staging")
     stage=validate_workflow_stage(stage_path,expected_stage_type="audit_bundle",allow_controlled_test=allow_controlled_test)
     paths=stage["output_paths"]
+    stored_report=load_json(paths["bundle-manifest.json"])
+    if stored_report.get("quality_epoch")!=current_quality_epoch:
+        raise WorkflowError("bundle_quality_epoch_mismatch","The bundle was produced under a different quality-control epoch.")
     request=load_workflow_request(paths["bundle-request.json"],"audit_bundle_request")
     if hashlib.sha256(canonical_json(request)).hexdigest()!=stage["manifest"]["request_sha256"]:
         raise WorkflowError("bundle_request_mismatch","Saved bundle request differs from its committed request hash.")
@@ -480,7 +624,8 @@ def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool 
     evidence.extend(hash_file(resolve_local_path(raw,require_exists=True)) for raw in
         [*request.get("semantic_stage_manifest_paths",[]),*request.get("reference_stage_manifest_paths",[])])
     page_images,attachments,image_bytes=_page_image_attachments(job,article_meta,requirements,source_blocks)
-    report,identity,expected=_make_packages(job,articles,requirements,sampling,optional,evidence,page_images,attachments,source_blocks)
+    report,identity,expected=_make_packages(job,articles,requirements,sampling,optional,evidence,page_images,attachments,
+        source_blocks,current_quality_epoch)
     expected.update(image_bytes)
     expected["bundle-request.json"]=canonical_json(request)
     expected["bundle-manifest.json"]=canonical_json(report)
@@ -489,7 +634,8 @@ def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool 
         raise WorkflowError("bundle_recomputation_mismatch","Bundle manifest, identity map, note, Bases or link output differs from current dependency recomputation.")
     if report["test_only"] and (report["input_kind"]!="synthetic" or not allow_controlled_test):
         raise WorkflowError("controlled_test_forbidden","A consumer must independently authorize synthetic test-only bundles.")
-    return {"stage":stage,"bundle":report,"identity_map":identity,"files":paths,
+    return {"stage":stage,"bundle":report,"identity_map":identity,"files":paths,"packages":report["packages"],
+        "exceptions":report["exceptions"],"quality_epoch":current_quality_epoch,
         "input_kind":report["input_kind"],"execution_kind":report["execution_kind"],
         "test_only":report["test_only"],"provenance":report["provenance"]}
 
