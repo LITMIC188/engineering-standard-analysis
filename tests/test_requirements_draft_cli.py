@@ -18,40 +18,63 @@ class RequirementsDraftCliTests(unittest.TestCase):
     def test_nonexistent_request_is_rejected_as_json(self)->None:
         p=self.invoke(["export","--request",str(ROOT/"absent-requirements-request.json")],3)
         self.assertEqual(json.loads(p.stdout)["status"],"rejected")
-    def test_span_uses_exact_unicode_code_point_slice(self)->None:
-        sys.path.insert(0,str(ROOT/"scripts")); from requirements_draft import _validate_spans
-        source={"B-1":"A😀 B\r\nC"}
-        self.assertEqual(_validate_spans({"source_spans":[{"block_id":"B-1","start":1,"end":2,"quote":"😀"}]},source)[0]["quote"],"😀")
-        with self.assertRaises(Exception): _validate_spans({"source_spans":[{"block_id":"B-1","start":1,"end":2,"quote":"A"}]},source)
-    def test_shared_trace_validator_accepts_requirements_kind_and_checks_result_hash(self)->None:
-        sys.path.insert(0,str(ROOT/"scripts")); from workflow_task import validate_task_execution
-        from job_contract import canonical_json
-        with tempfile.TemporaryDirectory(prefix="esa-requirements-trace-") as tmp:
-            d=Path(tmp); result={"requirements":[{"summary":"Must work"}]}; digest=hashlib.sha256(canonical_json(result)).hexdigest()
-            raw={"task_ref":"codex-agent:fixture","turn_or_call_id":"call-1","model":"model-x","effort":"medium","task_id":"t1","task_kind":"requirements","request_sha256":"a"*64,"result_content_sha256":digest,"evidence_kind":"test_only"}
-            raw_path=d/"raw.json"; raw_path.write_bytes(canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
-            trace_path=d/"trace.json"; trace_path.write_bytes(canonical_json(trace)); task={"task_id":"t1","task_kind":"requirements","request_sha256":"a"*64,"input_sha256":"b"*64,"expected_producer":{"model":"model-x","effort":"medium"},"input_kind":"synthetic","allow_controlled_test":True}
-            payload={"task_id":"t1","task_kind":"requirements","request_sha256":"a"*64,"input_sha256":"b"*64,"result":result,"producer":{"execution_kind":"controlled_test","model":"model-x","effort":"medium","task_ref":"codex-agent:fixture"},"evidence_refs":[{"kind":"codex_task_trace","path":str(trace_path),"sha256":hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}
-            self.assertTrue(validate_task_execution(task,payload))
     def test_ready_source_exports_imports_and_loads_an_atomic_draft(self)->None:
         from tests.test_source_advance_cli import SourceAdvanceCliTests
         sys.path.insert(0,str(ROOT/"scripts")); import job_contract
         with tempfile.TemporaryDirectory(prefix="esa-requirements-ready-") as temporary:
             root=Path(temporary); fixture=SourceAdvanceCliTests(); manifest,candidate_manifest,review_manifest,candidate=fixture.prepare_pipeline(root)
-            advance_stage,advance_response=fixture.advance(root,manifest,candidate_manifest,review_manifest); self.assertEqual(advance_response["status"],"complete")
+            # Supply deliberately exact source text through the source-review stage so the
+            # end-to-end requirements CLI must handle a non-BMP code point and CRLF bytes.
+            candidate["blocks"][0]["original_text"]="1 Scope\nThis is a complete synthetic source page. 😀\r\nC"
+            candidate_path=candidate_manifest.parent/"candidates.json"
+            candidate_path.write_text(json.dumps(candidate,ensure_ascii=False,sort_keys=True,separators=(",",":"))+"\n",encoding="utf-8")
+            candidate_record=json.loads(candidate_manifest.read_text(encoding="utf-8"))
+            next(output for output in candidate_record["outputs"] if output["path"]=="candidates.json")["sha256"]=hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+            unsigned={key:value for key,value in candidate_record.items() if key!="manifest_sha256"}
+            candidate_record["manifest_sha256"]=hashlib.sha256((json.dumps(unsigned,ensure_ascii=False,sort_keys=True,separators=(",",":"))+"\n").encode("utf-8")).hexdigest()
+            candidate_manifest.write_text(json.dumps(candidate_record,ensure_ascii=False,sort_keys=True,separators=(",",":"))+"\n",encoding="utf-8")
+            review_request=json.loads((root/"review-request.json").read_text(encoding="utf-8")); review_request["stage_id"]="review-unicode"
+            review_request_path=root/"review-unicode-request.json"; review_request_path.write_text(json.dumps(review_request),encoding="utf-8")
+            reviewed=subprocess.run([sys.executable,"-X","utf8",str(ROOT/"scripts"/"source_review.py"),"--request",str(review_request_path)],cwd=ROOT,capture_output=True,text=True,encoding="utf-8")
+            self.assertEqual(reviewed.returncode,0,reviewed.stdout+reviewed.stderr)
+            review_manifest=manifest.parent/"source-stages"/"review-unicode"/"stage-manifest.json"
+            advance_stage,advance_response=fixture.advance(root,manifest,candidate_manifest,review_manifest,stage_id="advance-unicode"); self.assertEqual(advance_response["status"],"complete")
             block=candidate["blocks"][0]; task_id="req-task-1"; export_req=root/"req-export.json"
             export_req.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"req-export-1","source_advance_manifest_path":str(advance_stage/"stage-manifest.json"),"candidate_stage_manifest_path":str(candidate_manifest),"block_ids":[block["block_id"]],"task_id":task_id,"task_kind":"requirements","source_mode":"ready","expected_producer":{"model":"gpt-6.1-sol","effort":"high","role":"extractor"},"allow_controlled_test":True}),encoding="utf-8")
             self.invoke(["export","--request",str(export_req)],0); task_dir=manifest.parent/"workflow-stages"/"req-export-1"
-            task=json.loads((task_dir/"task.json").read_text(encoding="utf-8")); text=block["original_text"]; quote=text[:1]
-            extracted={"requirements":[{"block_id":block["block_id"],"source_spans":[{"block_id":block["block_id"],"start":0,"end":1,"quote":quote}],"summary":"Source states a requirement","requirement_level":"mandatory","applicability":"applicable","fields":[{"name":"value","source_spans":[{"block_id":block["block_id"],"start":0,"end":1,"quote":quote}]}],"conditions":[],"exceptions":[],"risk_tier":"unknown","rationale":"Needs professional review","topic_id":"topic-a","test_item_ids":["item-a"]}]}
-            digest=hashlib.sha256(job_contract.canonical_json(extracted)).hexdigest()
-            raw={"task_ref":"codex-agent:controlled-fixture","turn_or_call_id":"fixture-1","model":"gpt-6.1-sol","effort":"high","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"result_content_sha256":digest,"evidence_kind":"test_only"}
-            raw_path=root/"raw.json"; raw_path.write_bytes(job_contract.canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
-            trace_path=root/"trace.json"; trace_path.write_bytes(job_contract.canonical_json(trace)); result={"schema_version":"1.0","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"input_sha256":task["input_sha256"],"producer":{"execution_kind":"controlled_test","model":"gpt-6.1-sol","effort":"high","task_ref":raw["task_ref"]},"result":extracted,"evidence_refs":[{"kind":"codex_task_trace","path":str(trace_path),"sha256":hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}
-            result_path=root/"result.json"; result_path.write_bytes(job_contract.canonical_json(result)); import_req=root/"req-import.json"
+            task=json.loads((task_dir/"task.json").read_text(encoding="utf-8"))
+            import_req=root/"req-import.json"; result_path=root/"result.json"
             import_req.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"req-import-1","task_stage_manifest_path":str(task_dir/"stage-manifest.json"),"result_path":str(result_path),"attempt_id":"attempt-1","allow_controlled_test":True}),encoding="utf-8")
+
+            def write_traced_result(result_value:dict)->dict:
+                digest=hashlib.sha256(job_contract.canonical_json(result_value)).hexdigest()
+                raw={"task_ref":"codex-agent:controlled-fixture","turn_or_call_id":"fixture-1","model":"gpt-6.1-sol","effort":"high","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"result_content_sha256":digest,"evidence_kind":"test_only"}
+                raw_path=root/"raw.json"; raw_path.write_bytes(job_contract.canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
+                trace_path=root/"trace.json"; trace_path.write_bytes(job_contract.canonical_json(trace))
+                payload={"schema_version":"1.0","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"input_sha256":task["input_sha256"],"producer":{"execution_kind":"controlled_test","model":"gpt-6.1-sol","effort":"high","task_ref":raw["task_ref"]},"result":result_value,"evidence_refs":[{"kind":"codex_task_trace","path":str(trace_path),"sha256":hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}
+                return payload
+
+            span_emoji={"block_id":block["block_id"],"start":50,"end":51,"quote":"😀"}
+            span_crlf={"block_id":block["block_id"],"start":51,"end":53,"quote":"\r\n"}
+            extracted={"requirements":[{"block_id":block["block_id"],"source_spans":[span_emoji,span_crlf],"summary":"Source states a requirement","requirement_level":"mandatory","applicability":"applicable","fields":[{"name":"value","source_spans":[span_emoji]}],"conditions":[{"source_spans":[span_crlf]}],"exceptions":[],"risk_tier":"unknown","rationale":"Needs professional review","topic_id":"topic-a","test_item_ids":["item-a"]}]}
+            result=write_traced_result(extracted)
             untraced={**result,"evidence_refs":[]}; result_path.write_bytes(job_contract.canonical_json(untraced))
             waiting=self.invoke(["import","--request",str(import_req)],2); self.assertEqual(json.loads(waiting.stdout)["code"],"waiting_model")
+            result_path.write_bytes(job_contract.canonical_json(result))
+            for bad_span in (
+                {"block_id":block["block_id"],"start":50,"end":51,"quote":"A"},
+                {"block_id":block["block_id"],"start":50,"end":52,"quote":"😀"},
+            ):
+                bad={**extracted,"requirements":[{**extracted["requirements"][0],"source_spans":[bad_span]}]}
+                result_path.write_bytes(job_contract.canonical_json(write_traced_result(bad)))
+                rejected=self.invoke(["import","--request",str(import_req)],3)
+                self.assertEqual(json.loads(rejected.stdout)["code"],"span_mismatch")
+            result=write_traced_result(extracted)
+            result_path.write_bytes(job_contract.canonical_json(result))
+            tampered={**result,"result":{**extracted,"requirements":[{**extracted["requirements"][0],"summary":"tampered after trace capture"}]}}
+            result_path.write_bytes(job_contract.canonical_json(tampered))
+            rejected=self.invoke(["import","--request",str(import_req)],3)
+            self.assertEqual(json.loads(rejected.stdout)["code"],"trace_mismatch")
             result_path.write_bytes(job_contract.canonical_json(result))
             self.invoke(["import","--request",str(import_req)],0); import_stage=manifest.parent/"workflow-stages"/"req-import-1"/"stage-manifest.json"
             sys.path.insert(0,str(ROOT/"scripts")); from requirements_draft import load_requirements_stage
