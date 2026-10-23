@@ -73,7 +73,7 @@ def _token_check(block: dict[str, Any], translation: str) -> list[dict[str, Any]
 
 
 def _current_scope(manifest_path: Path, candidate_path: Path, advance_path: Path,
-                   allow_controlled_test: bool) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+                   allow_controlled_test: bool, quality_purpose: str = "ordinary_consume") -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     job = validate_workflow_job(manifest_path)
     advance = validate_stage(advance_path, expected_stage_type="source_advance")
     candidate_stage = validate_stage(candidate_path)
@@ -85,7 +85,8 @@ def _current_scope(manifest_path: Path, candidate_path: Path, advance_path: Path
     if not isinstance(current_ids, list) or not current_ids:
         raise WorkflowError("block_not_ready", "The current #6 scope has no ready blocks.")
     quality = validate_current_quality_chain(manifest_path, advance_path, candidate_path, current_ids,
-                                             allow_controlled_test=allow_controlled_test)
+                                             allow_controlled_test=allow_controlled_test, consumer_stage="translation",
+                                             quality_purpose=quality_purpose)
     if quality["draft"].get("ready_for_draft") != current_ids:
         raise WorkflowError("source_scope_mismatch", "The saved #6 scope differs from its live recomputation.")
     blocks = _ordered_blocks(candidate, current_ids)
@@ -188,7 +189,7 @@ def build(request_path: Path) -> int:
             translations[block_id] = translation
             translation_stages.append((path, loaded))
     quality = validate_current_quality_chain(manifest_path, advance_path, candidate_path,
-        [block["block_id"] for block in blocks], allow_controlled_test=request["allow_controlled_test"])
+        [block["block_id"] for block in blocks], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
     output_bytes, report = _render(blocks, translations, identity=job["manifest"], input_kind=quality["input_kind"],
         execution_kind=quality["execution_kind"], test_only=quality["test_only"] or any(stage["test_only"] for _, stage in translation_stages))
     stage_dir = resolve_workflow_stage_directory(job, request["stage_id"])
@@ -216,7 +217,8 @@ def build(request_path: Path) -> int:
                              "token_differences": len(report["token_differences"])})
 
 
-def load_articles_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
+def load_articles_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False,
+                        quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     """Revalidate source and #7 translation inputs, then recompute—not trust—the report."""
     stage = validate_workflow_stage(stage_manifest_path, expected_stage_type="draft_articles",
                                     allow_controlled_test=allow_controlled_test)
@@ -225,11 +227,12 @@ def load_articles_stage(stage_manifest_path: Path, *, allow_controlled_test: boo
     advance_path = roles["source_advance_manifest"]
     manifest_path = stage["job"]["manifest_path"]
     job, candidate_stage, advance, blocks = _current_scope(manifest_path, candidate_path, advance_path,
-                                                            allow_controlled_test)
+                                                            allow_controlled_test, quality_purpose)
     translations: dict[str, dict[str, Any]] = {}
     test_only = False
     for role in sorted(role for role in roles if role.startswith("translation_stage_manifest_")):
-        loaded = load_translation_stage(roles[role], allow_controlled_test=allow_controlled_test)
+        loaded = load_translation_stage(roles[role], allow_controlled_test=allow_controlled_test,
+                                        quality_purpose=quality_purpose)
         translation = loaded["translation"]
         if translation["block_id"] in translations or translation["block_id"] not in {b["block_id"] for b in blocks}:
             raise WorkflowError("translation_scope_mismatch", "Saved translation stage set contains duplicate or out-of-scope blocks.")
@@ -239,7 +242,8 @@ def load_articles_stage(stage_manifest_path: Path, *, allow_controlled_test: boo
         translations[translation["block_id"]] = translation
         test_only = test_only or loaded["test_only"]
     quality = validate_current_quality_chain(manifest_path, advance_path, candidate_path,
-        [block["block_id"] for block in blocks], allow_controlled_test=allow_controlled_test)
+        [block["block_id"] for block in blocks], allow_controlled_test=allow_controlled_test,
+        consumer_stage="translation", quality_purpose=quality_purpose)
     outputs, report = _render(blocks, translations, identity=job["manifest"], input_kind=quality["input_kind"],
         execution_kind=quality["execution_kind"], test_only=quality["test_only"] or test_only)
     for filename, contents in outputs.items():
@@ -263,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     except WorkflowError as error:
         if error.code in {"stage_conflict", "stage_input_changed", "source_hash_mismatch", "policy_hash_mismatch", "snapshot_recomputation_mismatch", "stage_registration_mismatch", "input_changed", "stale_task", "articles_recomputation_mismatch"}:
             return _response("conflict", error.code, message=str(error))
-        if error.code in {"block_not_ready", "controlled_test_forbidden", "control_chain_invalid", "control_chain_unsupported", "source_evidence_unknown"}:
+        if error.code in {"block_not_ready", "controlled_test_forbidden", "control_chain_invalid", "control_chain_unsupported", "quality_paused", "control_lock_held", "source_evidence_unknown"}:
             return _response("blocked", error.code, message=str(error))
         return _response("rejected", error.code, message=str(error))
     except ContractError as error:

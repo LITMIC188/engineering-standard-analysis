@@ -259,7 +259,7 @@ class SamplingCliTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "-X", "utf8", str(CLI), "plan", "--request", str(request_path)],
                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertEqual(json.loads(result.stdout)["code"], "control_chain_unsupported")
+            self.assertEqual(json.loads(result.stdout)["code"], "control_chain_invalid")
 
     def test_chinese_translation_population_is_empty(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

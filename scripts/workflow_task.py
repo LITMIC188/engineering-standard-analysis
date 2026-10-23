@@ -32,7 +32,7 @@ def _export(request_path: Path) -> int:
     request = load_workflow_request(request_path, "workflow_export_request")
     job = validate_workflow_job(Path(request["manifest_path"]))
     quality = validate_current_quality_chain(Path(request["manifest_path"]), Path(request["source_advance_manifest_path"]),
-        Path(request["candidate_stage_manifest_path"]), request["block_ids"], allow_controlled_test=request["allow_controlled_test"])
+        Path(request["candidate_stage_manifest_path"]), request["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
     if request["task_kind"] != "translation" or len(request["block_ids"]) != 1:
         raise WorkflowError("translation_scope_invalid", "A translation task must export exactly one primary source block.")
     blocks = quality["blocks"]
@@ -152,7 +152,7 @@ def _import(request_path: Path) -> int:
     if task.get("manifest_path") != str(job["manifest_path"]) or task.get("task_kind") != "translation":
         raise WorkflowError("task_job_mismatch", "Exported task is not bound to the requested job or translation kind.")
     quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
-        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=request["allow_controlled_test"])
+        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
     current_blocks = {block.get("block_id"): block for block in quality["candidate"].get("blocks", []) if isinstance(block, dict)}
     current_context = [current_blocks.get(block.get("block_id")) for block in task.get("context_blocks", []) if isinstance(block, dict)]
     task_scope_hash = _sha(canonical_json({"blocks": task["blocks"], "context_blocks": task["context_blocks"],
@@ -160,7 +160,8 @@ def _import(request_path: Path) -> int:
         "source_sha256": task["source_sha256"]}))
     task_request_hash = _sha(canonical_json({key: value for key, value in task.items() if key not in {
         "request_sha256", "manifest_path", "source_advance_manifest_path", "candidate_stage_manifest_path", "allow_controlled_test"}}))
-    if (quality["dependency_hashes"] != task["dependencies"] or quality["blocks"] != task["blocks"]
+    from workflow_contract import workflow_dependencies_match
+    if (not workflow_dependencies_match(quality["dependency_hashes"], task["dependencies"], quality_events_present=quality["quality_events_present"]) or quality["blocks"] != task["blocks"]
             or any(block is None for block in current_context) or current_context != task["context_blocks"]
             or task_scope_hash != task.get("input_sha256") or task_request_hash != task.get("request_sha256")):
         raise WorkflowError("stale_task", "Source, upstream stage or task scope changed after export; export a new task.")
@@ -220,7 +221,8 @@ def _import(request_path: Path) -> int:
     return _response("complete", "imported" if created else "idempotent", [*output_bytes, "stage-manifest.json"])
 
 
-def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
+def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False,
+                          quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     """Validate an imported translation and its live source/task/trace lineage for downstream consumers."""
     stage = validate_workflow_stage(stage_manifest_path, expected_stage_type="task_import",
                                     allow_controlled_test=allow_controlled_test)
@@ -243,7 +245,8 @@ def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: 
     if task["task_id"] != result_doc["task_id"]:
         raise WorkflowError("task_lineage_invalid", "Imported translation task id differs from its committed export.")
     quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
-        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=allow_controlled_test)
+        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=allow_controlled_test,
+        consumer_stage="translation", quality_purpose=quality_purpose)
     current_blocks = {block.get("block_id"): block for block in quality["candidate"].get("blocks", []) if isinstance(block, dict)}
     current_context = [current_blocks.get(block.get("block_id")) for block in task.get("context_blocks", []) if isinstance(block, dict)]
     scope_hash = _sha(canonical_json({"blocks": task["blocks"], "context_blocks": task["context_blocks"],
@@ -251,7 +254,9 @@ def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: 
         "source_sha256": task["source_sha256"]}))
     request_hash = _sha(canonical_json({key: value for key, value in task.items() if key not in {
         "request_sha256", "manifest_path", "source_advance_manifest_path", "candidate_stage_manifest_path", "allow_controlled_test"}}))
-    if (quality["blocks"] != task["blocks"] or quality["dependency_hashes"] != task["dependencies"]
+    from workflow_contract import workflow_dependencies_match
+    if (quality["blocks"] != task["blocks"] or not workflow_dependencies_match(quality["dependency_hashes"], task["dependencies"],
+            quality_events_present=quality["quality_events_present"], quality_purpose=quality_purpose)
             or any(block is None for block in current_context) or current_context != task["context_blocks"]
             or scope_hash != task["input_sha256"] or request_hash != task["request_sha256"]):
         raise WorkflowError("stale_task", "Imported translation no longer matches its current source task dependencies.")
@@ -291,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     except WorkflowError as error:
         if error.code in {"stage_conflict", "stage_input_changed", "stale_task", "attempt_conflict", "trace_mismatch", "source_hash_mismatch", "policy_hash_mismatch", "snapshot_recomputation_mismatch", "stage_registration_mismatch", "input_changed"}:
             return _response("conflict", error.code, message=str(error))
-        if error.code in {"block_not_ready", "controlled_test_forbidden", "control_chain_invalid", "control_chain_unsupported", "trace_record_missing", "source_evidence_unknown"}:
+        if error.code in {"block_not_ready", "controlled_test_forbidden", "control_chain_invalid", "control_chain_unsupported", "quality_paused", "control_lock_held", "trace_record_missing", "source_evidence_unknown"}:
             return _response("blocked", error.code, message=str(error))
         return _response("rejected", error.code, message=str(error))
     except ContractError as error:
