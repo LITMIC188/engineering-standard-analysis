@@ -26,7 +26,7 @@ class RequirementsDraftCliTests(unittest.TestCase):
     def test_shared_trace_validator_accepts_requirements_kind_and_checks_result_hash(self)->None:
         sys.path.insert(0,str(ROOT/"scripts")); from workflow_task import validate_task_execution
         from job_contract import canonical_json
-        with tempfile.TemporaryDirectory(dir=ROOT/".test-tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="esa-requirements-trace-") as tmp:
             d=Path(tmp); result={"requirements":[{"summary":"Must work"}]}; digest=hashlib.sha256(canonical_json(result)).hexdigest()
             raw={"task_ref":"codex-agent:fixture","turn_or_call_id":"call-1","model":"model-x","effort":"medium","task_id":"t1","task_kind":"requirements","request_sha256":"a"*64,"result_content_sha256":digest,"evidence_kind":"test_only"}
             raw_path=d/"raw.json"; raw_path.write_bytes(canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
@@ -36,7 +36,7 @@ class RequirementsDraftCliTests(unittest.TestCase):
     def test_ready_source_exports_imports_and_loads_an_atomic_draft(self)->None:
         from tests.test_source_advance_cli import SourceAdvanceCliTests
         sys.path.insert(0,str(ROOT/"scripts")); import job_contract
-        with tempfile.TemporaryDirectory(dir=ROOT/".test-tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="esa-requirements-ready-") as temporary:
             root=Path(temporary); fixture=SourceAdvanceCliTests(); manifest,candidate_manifest,review_manifest,candidate=fixture.prepare_pipeline(root)
             advance_stage,advance_response=fixture.advance(root,manifest,candidate_manifest,review_manifest); self.assertEqual(advance_response["status"],"complete")
             block=candidate["blocks"][0]; task_id="req-task-1"; export_req=root/"req-export.json"
@@ -59,7 +59,7 @@ class RequirementsDraftCliTests(unittest.TestCase):
     def test_pending_review_scope_stays_pending_and_cannot_pass(self)->None:
         from tests.test_source_advance_cli import SourceAdvanceCliTests
         sys.path.insert(0,str(ROOT/"scripts")); import job_contract
-        with tempfile.TemporaryDirectory(dir=ROOT/".test-tmp") as temporary:
+        with tempfile.TemporaryDirectory(prefix="esa-requirements-pending-") as temporary:
             root=Path(temporary); fixture=SourceAdvanceCliTests(); manifest,candidate_manifest,review_manifest,candidate=fixture.prepare_pipeline(root)
             advance_stage,advance_response=fixture.advance(root,manifest,candidate_manifest,review_manifest); self.assertEqual(advance_response["status"],"complete")
             block=candidate["blocks"][0]; task_id="pending-task-1"; export_req=root/"pending-export.json"
