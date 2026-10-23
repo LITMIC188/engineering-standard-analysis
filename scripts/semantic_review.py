@@ -72,9 +72,13 @@ def _build_import_outputs(task:dict[str,Any],result:dict[str,Any],attempt_id:str
         if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
         good=[]
         for finding in fs:
-            if not isinstance(finding,dict) or finding.get("category") not in CATEGORIES or not isinstance(finding.get("rationale"),str) or not finding["rationale"].strip() or not isinstance(finding.get("evidence_refs"),list) or not finding["evidence_refs"]: raise WorkflowError("semantic_finding_invalid","Findings need a supported category, rationale, and evidence references.")
+            refs=finding.get("evidence_refs") if isinstance(finding,dict) else None
+            alias={"kind":"bound_task_execution","task_id":task["task_id"],"task_ref":producer["task_ref"]}
+            if not isinstance(finding,dict) or finding.get("category") not in CATEGORIES or not isinstance(finding.get("rationale"),str) or not finding["rationale"].strip() or not isinstance(refs,list) or not refs or any(ref!=alias for ref in refs): raise WorkflowError("semantic_finding_evidence_invalid","Finding evidence_refs must identify this result's bound task execution.")
             if not _validate_span(finding.get("source_span"),block["original_text"]) or trans is None or not _validate_span(finding.get("translation_span"),trans): raise WorkflowError("semantic_span_invalid","Source and translation spans must exactly match their Unicode code-point slices.")
-            good.append({"block_id":bid,**finding})
+            if evidence_bound:
+                trace_refs=[ref for ref in result["evidence_refs"] if isinstance(ref,dict) and ref.get("kind")=="codex_task_trace"]
+                good.append({"block_id":bid,**{**finding,"evidence_refs":trace_refs}})
         if state=="checked" and (trans is None or not evidence_bound): state="unresolved"
         checked.append({"block_id":bid,"status":state,"finding_count":len(good) if evidence_bound else 0})
         if evidence_bound: findings.extend(good)

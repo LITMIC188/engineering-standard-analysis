@@ -189,7 +189,13 @@ def _import(path: Path) -> int:
         if prior.get("task_id")==task["task_id"]:
             prior_stage=validate_workflow_stage(sibling.parent/"stage-manifest.json",expected_stage_type="requirements_import",allow_controlled_test=req["allow_controlled_test"])
             load_requirements_stage(sibling.parent/"stage-manifest.json",allow_controlled_test=req["allow_controlled_test"])
-            if prior.get("attempt_id")==req["attempt_id"] and prior_stage["output_paths"]["result.json"].read_bytes()==out["result.json"]: return response("complete","idempotent",["result.json","import-report.json","requirements.json","risk-queue.json","package-candidates.json","preview.md","stage-manifest.json"])
+            prior_result=load_workflow_request(prior_stage["output_paths"]["result.json"],"requirements_draft_imported_result")
+            prior_task_roles=[item for item in prior_stage["manifest"]["inputs"] if item["role"]=="task_stage_manifest"]
+            same_task=(len(prior_task_roles)==1 and resolve_local_path(prior_task_roles[0]["path"],require_exists=True)==Path(task_stage_path))
+            same_result=(prior_result.get("result")==result and prior_result.get("trace_refs")==result.get("evidence_refs"))
+            if (same_task and prior_result.get("task_id")==task["task_id"] and prior_result.get("attempt_id")==req["attempt_id"]
+                    and same_result):
+                return response("complete","idempotent",["result.json","import-report.json","requirements.json","risk-queue.json","package-candidates.json","preview.md","stage-manifest.json"])
             raise WorkflowError("attempt_conflict","This task already has an import; export a new task for another attempt.")
     record=build_workflow_stage_record(job=job,stage_id=req["stage_id"],stage_type="requirements_import",request=req,inputs=inputs,outputs=[{"path":k,"sha256":sha(v)} for k,v in sorted(out.items())]); created=commit_workflow_stage(stage_dir=stage_dir,record=record,output_bytes=out)
     return response("complete","imported" if created else "idempotent",[*out,"stage-manifest.json"])

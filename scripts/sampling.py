@@ -475,7 +475,13 @@ def _load_sampling_stage(stage_manifest_path: Path, *, allow_controlled_test: bo
     expected_inputs = _input_paths(payload, data, Path(manifest_path))
     if set(roles) != set(expected_inputs) or any(Path(roles[role]) != expected_inputs[role] for role in expected_inputs):
         raise WorkflowError("sampling_input_set_mismatch", "Sampling stage input roles differ from its source-bound request.")
-    computed = _make_plan(payload, data, _build_population(payload, data, quality_purpose))
+    population = _build_population(payload, data, quality_purpose)
+    if not allow_controlled_test and (
+            data["evidence"]["input_kind"] == "synthetic"
+            or data["evidence"]["execution_kind"] == "controlled_test"
+            or data["evidence"]["test_only"]):
+        raise WorkflowError("controlled_test_forbidden", "This consumer has not authorized synthetic or controlled-test sampling evidence.")
+    computed = _make_plan(payload, data, population)
     if "quality_epoch" in committed_plan:
         computed["quality_epoch"] = current_epoch
     if canonical_json(computed) != canonical_json(committed_plan):
