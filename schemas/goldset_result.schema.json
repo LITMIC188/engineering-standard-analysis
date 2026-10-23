@@ -32,7 +32,7 @@
               "properties": {
                 "category": {"enum": ["number", "unit", "negation", "condition", "safety"]},
                 "source_span": {"$ref": "#/$defs/span"},
-                "translation_span": {"$ref": "#/$defs/span"}
+                "translation_span": {"anyOf": [{"$ref": "#/$defs/span"}, {"type": "null"}]}
               }
             }}
           }

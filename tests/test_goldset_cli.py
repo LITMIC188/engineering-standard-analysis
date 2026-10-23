@@ -14,6 +14,38 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "scripts" / "goldset.py"
 
 
+def unicode_cjk_pdf_pages(pages: list[list[str]]) -> bytes:
+    """Build a small PDF with a ToUnicode CMap so pypdf extracts exact CJK text."""
+    text = "\n".join(line for page in pages for line in page)
+    chars = sorted({ord(char) for char in text if char != "\n"})
+    cmap = ("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        f"{len(chars)} beginbfchar\n" + "".join(f"<{char:04X}> <{char:04X}>\n" for char in chars) +
+        "endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n").encode("ascii")
+    content = "BT /F1 12 Tf 30 80 Td <" + "".join(f"{ord(char):04X}" for char in text if char != "\n") + "> Tj ET"
+    stream = content.encode("ascii")
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>",
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity >>",
+        b"<< /Type /FontDescriptor /FontName /STSong-Light /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 >>",
+        b"<< /Length " + str(len(cmap)).encode() + b" >>\nstream\n" + cmap + b"endstream"]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{index} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
+    return bytes(pdf)
+
+
 class GoldsetCliTests(unittest.TestCase):
     def invoke(self, args: list[str], expected: int) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
@@ -40,6 +72,137 @@ class GoldsetCliTests(unittest.TestCase):
             request.write_text("{}\n", encoding="utf-8")
             result = self.invoke(["export", "--request", str(request)], 3)
             self.assertEqual(json.loads(result.stdout)["status"], "rejected")
+
+    def test_chinese_source_only_export_without_translation(self) -> None:
+        """A typed Chinese source scope can produce source-only annotation candidates."""
+        from tests.workflow_fixtures import prepare_ready_source
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from job_contract import canonical_json
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            import tests.workflow_fixtures as fixtures
+            regular_pdf_builder = fixtures.text_pdf_pages
+            fixtures.text_pdf_pages = unicode_cjk_pdf_pages
+            try:
+                manifest, candidate_path, advance_path, candidate = prepare_ready_source(
+                    root, source_lang="zh", source_pages=[["若压力超过5 bar，则停止；不得重启。"]])
+            finally:
+                fixtures.text_pdf_pages = regular_pdf_builder
+            block = candidate["blocks"][0]
+            self.assertEqual(block["original_text"], "若压力超过5 bar，则停止；不得重启。")
+            req_export = root / "req-export.json"
+            req_export.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-req-export", "source_advance_manifest_path": str(advance_path),
+                "candidate_stage_manifest_path": str(candidate_path), "block_ids": [block["block_id"]],
+                "task_id": "source-only-req-task", "task_kind": "requirements", "source_mode": "ready",
+                "expected_producer": {"model": "gpt-6.1-sol", "effort": "high", "role": "extractor"},
+                "allow_controlled_test": True}), encoding="utf-8")
+            req_cli = ROOT / "scripts" / "requirements_draft.py"
+            env = os.environ.copy()
+            env["PYTHONPATH"] = os.pathsep.join([str(ROOT / "scripts"), env.get("PYTHONPATH", "")])
+            def run(script: Path, args: list[str], expected: int) -> dict:
+                result = subprocess.run([sys.executable, "-X", "utf8", str(script), *args], cwd=ROOT,
+                    capture_output=True, text=True, encoding="utf-8", env=env, check=False)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                return json.loads(result.stdout)
+            run(req_cli, ["export", "--request", str(req_export)], 0)
+            req_task = json.loads((manifest.parent / "workflow-stages" / "source-only-req-export" / "task.json").read_text(encoding="utf-8"))
+            span = {"block_id": block["block_id"], "start": 0, "end": 3, "quote": "若压力"}
+            requirement = {"block_id": block["block_id"], "source_spans": [span], "summary": "安全要求",
+                "requirement_level": "mandatory", "applicability": "applicable",
+                "fields": [{"name": "action", "source_spans": [span]}],
+                "conditions": [], "exceptions": [], "risk_tier": "safety_critical", "rationale": "fixture",
+                "topic_id": "pressure", "test_item_ids": ["test-pressure"]}
+            body = {"requirements": [requirement]}
+            digest = hashlib.sha256(canonical_json(body)).hexdigest()
+            task_ref = "codex-agent:source-only-req"
+            trace_base = {"task_ref": task_ref, "turn_or_call_id": "source-only-req", "model": "gpt-6.1-sol",
+                "effort": "high", "task_id": req_task["task_id"], "task_kind": "requirements",
+                "request_sha256": req_task["request_sha256"], "result_content_sha256": digest,
+                "evidence_kind": "test_only"}
+            raw_path = root / "req-raw.json"
+            raw_path.write_bytes(canonical_json(trace_base))
+            trace_path = root / "req-trace.json"
+            trace_path.write_bytes(canonical_json({"schema_version": "1.0", "capture_method": "codex_subagent_tool",
+                **trace_base, "captured_at": "2026-10-23T00:00:00Z",
+                "raw_record": {"path": str(raw_path), "sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest()}}))
+            result_path = root / "req-result.json"
+            result_path.write_bytes(canonical_json({"schema_version": "1.0", "task_id": req_task["task_id"],
+                "task_kind": "requirements", "request_sha256": req_task["request_sha256"],
+                "input_sha256": req_task["input_sha256"], "producer": {"execution_kind": "controlled_test",
+                    "model": "gpt-6.1-sol", "effort": "high", "task_ref": task_ref}, "result": body,
+                "evidence_refs": [{"kind": "codex_task_trace", "path": str(trace_path),
+                    "sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}))
+            req_import = root / "req-import.json"
+            req_import.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-req-import", "task_stage_manifest_path": str(manifest.parent / "workflow-stages" / "source-only-req-export" / "stage-manifest.json"),
+                "result_path": str(result_path), "attempt_id": "source-only-req-attempt", "allow_controlled_test": True}), encoding="utf-8")
+            run(req_cli, ["import", "--request", str(req_import)], 0)
+            export_req = root / "goldset-export.json"
+            export_req.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-goldset-export", "requirements_stage_manifest_path": str(manifest.parent / "workflow-stages" / "source-only-req-import" / "stage-manifest.json"),
+                "source_only": True, "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["export", "--request", str(export_req)], 0)
+            samples = json.loads((manifest.parent / "workflow-stages" / "source-only-goldset-export" / "samples.json").read_text(encoding="utf-8"))
+            self.assertEqual({item["category"] for item in samples["samples"]},
+                {"number", "unit", "negation", "condition", "safety"})
+            self.assertTrue(any(item["category"] == "negation" for item in samples["samples"]))
+            self.assertTrue(all(item["translation_required"] is False and item["translation_span"] is None and item["translation_text"] is None for item in samples["samples"]))
+            self.assertTrue(all(item["source_locator"]["sha256"] == candidate["source"]["sha256"] for item in samples["samples"]))
+            self.assertEqual(samples["source_mode"], "source_only")
+            negation = next(item for item in samples["samples"] if item["category"] == "negation")
+            annotation = {"schema_version": "1.0", "samples_sha256": hashlib.sha256(canonical_json(samples)).hexdigest(),
+                "test_only": True, "human_confirmed": False, "answers": [
+                    {"sample_id": item["sample_id"], "uncertain": False,
+                     "expected_findings": ([{"category": "negation", "source_span": item["source_span"], "translation_span": None}]
+                        if item["sample_id"] == negation["sample_id"] else [])} for item in samples["samples"]]}
+            annotation_path = root / "source-only-annotations.json"
+            annotation_path.write_bytes(canonical_json(annotation))
+            export_stage_manifest = manifest.parent / "workflow-stages" / "source-only-goldset-export" / "stage-manifest.json"
+            freeze_req = root / "source-only-freeze.json"
+            freeze_req.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-freeze", "export_stage_manifest_path": str(export_stage_manifest),
+                "annotations_path": str(annotation_path), "test_only": True, "task_id": "source-only-blind-task",
+                "expected_producer": {"model": "fixture-model", "effort": "medium", "role": "reviewer"},
+                "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["freeze", "--request", str(freeze_req)], 0)
+            freeze_dir = manifest.parent / "workflow-stages" / "source-only-freeze"
+            blind = json.loads((freeze_dir / "blind-input.json").read_text(encoding="utf-8"))
+            self.assertTrue(all(item["translation_span"] is None and item["translation_text"] is None for item in blind["samples"]))
+            self.assertEqual(blind["source_mode"], "source_only")
+            result_body = {"samples": [{"sample_id": item["sample_id"], "findings": (
+                [{"category": "negation", "source_span": item["source_span"], "translation_span": None}]
+                if item["sample_id"] == negation["sample_id"] else [])} for item in blind["samples"]]}
+            result_digest = hashlib.sha256(canonical_json(result_body)).hexdigest()
+            task_ref = "codex-agent:source-only-blind"
+            trace_base = {"task_ref": task_ref, "turn_or_call_id": "source-only-blind", "model": "fixture-model",
+                "effort": "medium", "task_id": blind["task_id"], "task_kind": "semantic_review",
+                "request_sha256": blind["request_sha256"], "result_content_sha256": result_digest,
+                "evidence_kind": "test_only"}
+            raw_path = root / "blind-raw.json"
+            raw_path.write_bytes(canonical_json(trace_base))
+            trace_path = root / "blind-trace.json"
+            trace_path.write_bytes(canonical_json({"schema_version": "1.0", "capture_method": "codex_subagent_tool",
+                **trace_base, "captured_at": "2026-10-23T00:00:00Z",
+                "raw_record": {"path": str(raw_path), "sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest()}}))
+            result_path = root / "source-only-result.json"
+            result_path.write_bytes(canonical_json({"schema_version": "1.0", "task_id": blind["task_id"],
+                "task_kind": "semantic_review", "request_sha256": blind["request_sha256"],
+                "input_sha256": blind["input_sha256"], "producer": {"execution_kind": "controlled_test",
+                    "model": "fixture-model", "effort": "medium", "task_ref": task_ref}, "result": result_body,
+                "evidence_refs": [{"kind": "codex_task_trace", "path": str(trace_path),
+                    "sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}))
+            evaluate_req = root / "source-only-evaluate.json"
+            evaluate_req.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-evaluate", "freeze_stage_manifest_path": str(freeze_dir / "stage-manifest.json"),
+                "result_path": str(result_path), "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["evaluate", "--request", str(evaluate_req)], 0)
+            report = json.loads((manifest.parent / "workflow-stages" / "source-only-evaluate" / "evaluation-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["per_category"]["negation"]["TP"], 1)
+            self.assertEqual(report["execution_kind"], "controlled_test")
+            self.assertEqual(report["source_mode"], "source_only")
 
     def test_export_freeze_and_blind_evaluate_preserve_exact_unit_scoring(self) -> None:
         """Exercise the frozen file handoff through all three public CLI stages."""
@@ -147,6 +310,10 @@ class GoldsetCliTests(unittest.TestCase):
             samples = json.loads((export_dir / "samples.json").read_text(encoding="utf-8"))
             self.assertEqual({item["category"] for item in samples["samples"]},
                 {"number", "unit", "negation", "condition", "safety"})
+            self.assertEqual(samples["execution_kind"], "controlled_test")
+            self.assertEqual(samples["input_kind"], "synthetic")
+            self.assertTrue(samples["test_only"])
+            self.assertEqual(samples["source_mode"], "paired_translation")
             unit_sample = next(item for item in samples["samples"] if item["category"] == "unit")
             self.assertEqual(unit_sample["source_span"]["quote"], "bar")
 
@@ -189,6 +356,8 @@ class GoldsetCliTests(unittest.TestCase):
             freeze_dir = manifest.parent / "workflow-stages" / "goldset-freeze"
             blind = json.loads((freeze_dir / "blind-input.json").read_text(encoding="utf-8"))
             self.assertNotIn("expected_findings", json.dumps(blind))
+            self.assertNotIn("answers_sha256", blind)
+            self.assertNotIn("answers.json", json.dumps(blind))
             replay_request = root / "goldset-freeze-replay.json"
             replay = json.loads(freeze_req.read_text(encoding="utf-8"))
             replay["stage_id"] = "goldset-freeze-replay"
@@ -224,6 +393,7 @@ class GoldsetCliTests(unittest.TestCase):
             self.assertEqual(report["per_category"]["unit"]["TP"], 1)
             self.assertEqual(report["per_category"]["unit"]["FP"], 0)
             self.assertEqual(report["per_category"]["unit"]["FN"], 0)
+            self.assertEqual(report["per_category"]["unit"]["denominator"], 1)
             self.assertEqual(report["per_category"]["safety"]["TP"], 1)
             self.assertEqual(report["per_category"]["negation"]["FN"], 1)
             self.assertEqual(report["per_category"]["number"]["FP"], 0)
@@ -232,6 +402,68 @@ class GoldsetCliTests(unittest.TestCase):
             self.assertEqual(report["per_category"]["condition"]["FP"], 1)
             self.assertEqual(report["per_category"]["condition"]["negative_sample_count"], 1)
             self.assertEqual(len(report["per_category"]["negation"]["missed_finding_ids"]), 1)
+            missed = report["per_category"]["negation"]["missed_findings"][0]
+            self.assertEqual((missed["sample_id"], missed["category"], missed["source_span"]["quote"]),
+                (next(item["sample_id"] for item in samples["samples"] if item["category"] == "negation"), "negation", "not"))
+            self.assertEqual(missed["translation_span"]["quote"], unit_sample["translation_text"])
+            self.assertEqual(report["missed_finding_ids"], [missed["finding_id"]])
+            self.assertEqual(report["missed_findings"], [missed])
+            self.assertEqual(report["execution_kind"], "controlled_test")
+            self.assertEqual(report["requirements_execution_kind"], "controlled_test")
+            self.assertEqual(report["model_execution_kind"], "controlled_test")
+
+            # A new frozen task without an execution trace is reportable but unscored.
+            no_trace_freeze_req = json.loads(freeze_req.read_text(encoding="utf-8"))
+            no_trace_freeze_req.update({"stage_id": "goldset-freeze-no-trace", "task_id": "goldset-blind-no-trace"})
+            no_trace_freeze_path = root / "goldset-freeze-no-trace.json"
+            no_trace_freeze_path.write_text(json.dumps(no_trace_freeze_req), encoding="utf-8")
+            self.invoke(["freeze", "--request", str(no_trace_freeze_path)], 0)
+            no_trace_freeze_dir = manifest.parent / "workflow-stages" / "goldset-freeze-no-trace"
+            no_trace_blind = json.loads((no_trace_freeze_dir / "blind-input.json").read_text(encoding="utf-8"))
+            no_trace_body = {"samples": [{"sample_id": sample["sample_id"], "findings": []}
+                for sample in no_trace_blind["samples"]]}
+            no_trace_result = traced_payload(no_trace_blind, no_trace_body, "semantic_review", "no-trace-fixture")
+            no_trace_result["evidence_refs"] = []
+            no_trace_result_path = root / "no-trace-result.json"
+            no_trace_result_path.write_bytes(canonical_json(no_trace_result))
+            no_trace_eval_req = root / "no-trace-evaluate.json"
+            no_trace_eval_req.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "goldset-evaluate-no-trace", "freeze_stage_manifest_path": str(no_trace_freeze_dir / "stage-manifest.json"),
+                "result_path": str(no_trace_result_path), "allow_controlled_test": True}), encoding="utf-8")
+            no_trace_response = self.invoke(["evaluate", "--request", str(no_trace_eval_req)], 2)
+            self.assertEqual(json.loads(no_trace_response.stdout)["code"], "insufficient_evidence")
+            no_trace_report = json.loads((manifest.parent / "workflow-stages" / "goldset-evaluate-no-trace" / "evaluation-report.json").read_text(encoding="utf-8"))
+            self.assertEqual((no_trace_report["status"], no_trace_report["execution_evidence"]),
+                ("insufficient_evidence", "missing"))
+
+            all_uncertain_answers = {**annotation, "answers": [
+                {"sample_id": sample["sample_id"], "uncertain": True, "expected_findings": []}
+                for sample in samples["samples"]]}
+            all_uncertain_path = root / "all-uncertain-annotations.json"
+            all_uncertain_path.write_bytes(canonical_json(all_uncertain_answers))
+            all_uncertain_freeze_req = json.loads(freeze_req.read_text(encoding="utf-8"))
+            all_uncertain_freeze_req.update({"stage_id": "goldset-freeze-all-uncertain",
+                "annotations_path": str(all_uncertain_path), "task_id": "goldset-all-uncertain-task"})
+            all_uncertain_freeze_path = root / "all-uncertain-freeze.json"
+            all_uncertain_freeze_path.write_text(json.dumps(all_uncertain_freeze_req), encoding="utf-8")
+            self.invoke(["freeze", "--request", str(all_uncertain_freeze_path)], 0)
+            all_uncertain_dir = manifest.parent / "workflow-stages" / "goldset-freeze-all-uncertain"
+            all_uncertain_blind = json.loads((all_uncertain_dir / "blind-input.json").read_text(encoding="utf-8"))
+            all_uncertain_body = {"samples": [{"sample_id": sample["sample_id"], "findings": []}
+                for sample in all_uncertain_blind["samples"]]}
+            all_uncertain_result = traced_payload(all_uncertain_blind, all_uncertain_body,
+                "semantic_review", "all-uncertain-fixture")
+            all_uncertain_result_path = root / "all-uncertain-result.json"
+            all_uncertain_result_path.write_bytes(canonical_json(all_uncertain_result))
+            all_uncertain_eval_path = root / "all-uncertain-evaluate.json"
+            all_uncertain_eval_path.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "goldset-evaluate-all-uncertain", "freeze_stage_manifest_path": str(all_uncertain_dir / "stage-manifest.json"),
+                "result_path": str(all_uncertain_result_path), "allow_controlled_test": True}), encoding="utf-8")
+            all_uncertain_response = self.invoke(["evaluate", "--request", str(all_uncertain_eval_path)], 2)
+            self.assertEqual(json.loads(all_uncertain_response.stdout)["code"], "insufficient_evidence")
+            all_uncertain_report = json.loads((manifest.parent / "workflow-stages" / "goldset-evaluate-all-uncertain" / "evaluation-report.json").read_text(encoding="utf-8"))
+            self.assertEqual((all_uncertain_report["status"], all_uncertain_report["execution_evidence"], all_uncertain_report["evaluable_sample_count"]),
+                ("insufficient_evidence", "bound", 0))
             replay_eval = json.loads(evaluation_req.read_text(encoding="utf-8"))
             replay_eval["stage_id"] = "goldset-evaluate-replay"
             replay_eval_path = root / "goldset-evaluate-replay.json"
