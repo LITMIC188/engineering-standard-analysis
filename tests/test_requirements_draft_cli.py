@@ -48,11 +48,11 @@ class RequirementsDraftCliTests(unittest.TestCase):
             import_req=root/"req-import.json"; result_path=root/"result.json"
             import_req.write_text(json.dumps({"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"req-import-1","task_stage_manifest_path":str(task_dir/"stage-manifest.json"),"result_path":str(result_path),"attempt_id":"attempt-1","allow_controlled_test":True}),encoding="utf-8")
 
-            def write_traced_result(result_value:dict)->dict:
+            def write_traced_result(result_value:dict,label:str="") ->dict:
                 digest=hashlib.sha256(job_contract.canonical_json(result_value)).hexdigest()
                 raw={"task_ref":"codex-agent:controlled-fixture","turn_or_call_id":"fixture-1","model":"gpt-6.1-sol","effort":"high","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"result_content_sha256":digest,"evidence_kind":"test_only"}
-                raw_path=root/"raw.json"; raw_path.write_bytes(job_contract.canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
-                trace_path=root/"trace.json"; trace_path.write_bytes(job_contract.canonical_json(trace))
+                raw_path=root/f"raw{('-'+label) if label else ''}.json"; raw_path.write_bytes(job_contract.canonical_json(raw)); trace={"schema_version":"1.0","capture_method":"codex_subagent_tool",**raw,"captured_at":"2026-10-23T00:00:00Z","raw_record":{"path":str(raw_path),"sha256":hashlib.sha256(raw_path.read_bytes()).hexdigest()}}
+                trace_path=root/f"trace{('-'+label) if label else ''}.json"; trace_path.write_bytes(job_contract.canonical_json(trace))
                 payload={"schema_version":"1.0","task_id":task_id,"task_kind":"requirements","request_sha256":task["request_sha256"],"input_sha256":task["input_sha256"],"producer":{"execution_kind":"controlled_test","model":"gpt-6.1-sol","effort":"high","task_ref":raw["task_ref"]},"result":result_value,"evidence_refs":[{"kind":"codex_task_trace","path":str(trace_path),"sha256":hashlib.sha256(trace_path.read_bytes()).hexdigest()}]}
                 return payload
 
@@ -90,6 +90,24 @@ class RequirementsDraftCliTests(unittest.TestCase):
             self.assertEqual(json.loads(rejected.stdout)["code"],"trace_mismatch")
             result_path.write_bytes(job_contract.canonical_json(result))
             self.invoke(["import","--request",str(import_req)],0); import_stage=manifest.parent/"workflow-stages"/"req-import-1"/"stage-manifest.json"
+            # Stage ID is operational request metadata: repeating the same attempt
+            # and exact traced result under another ID must remain idempotent.
+            repeated_request={**json.loads(import_req.read_text(encoding="utf-8")),"stage_id":"req-import-repeat"}
+            repeated_path=root/"req-import-repeat.json"; repeated_path.write_text(json.dumps(repeated_request),encoding="utf-8")
+            repeated=self.invoke(["import","--request",str(repeated_path)],0)
+            self.assertEqual(json.loads(repeated.stdout)["code"],"idempotent")
+            self.assertFalse((manifest.parent/"workflow-stages"/"req-import-repeat").exists())
+            for attempt, changed in (("attempt-other",False),("attempt-1",True)):
+                conflict_request={**repeated_request,"stage_id":f"req-import-conflict-{attempt}-{changed}","attempt_id":attempt}
+                conflict_path=root/f"conflict-{attempt}-{changed}.json"; conflict_path.write_text(json.dumps(conflict_request),encoding="utf-8")
+                if changed:
+                    changed_result={**extracted,"requirements":[{**extracted["requirements"][0],"summary":"different extracted summary"}]}
+                    changed_result_path=root/"changed-result.json"
+                    changed_result_path.write_bytes(job_contract.canonical_json(write_traced_result(changed_result,"changed")))
+                    conflict_request["result_path"]=str(changed_result_path)
+                    conflict_path.write_text(json.dumps(conflict_request),encoding="utf-8")
+                conflict=self.invoke(["import","--request",str(conflict_path)],4)
+                self.assertEqual(json.loads(conflict.stdout)["code"],"attempt_conflict")
             sys.path.insert(0,str(ROOT/"scripts")); from requirements_draft import load_requirements_stage
             loaded=load_requirements_stage(import_stage,allow_controlled_test=True); self.assertEqual(len(loaded["requirements"]["requirements"]),1); self.assertFalse(loaded["pass_eligible"])
             self.assertEqual({key:loaded[key] for key in ("input_kind","execution_kind","source_execution_kind","model_execution_kind","test_only","evidence_kind")},{"input_kind":"synthetic","execution_kind":"controlled_test","source_execution_kind":"controlled_test","model_execution_kind":"controlled_test","test_only":True,"evidence_kind":"test_only"})

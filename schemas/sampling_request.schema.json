@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/sampling_request.schema.json",
+  "title": "ESA sampling plan request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "stage_kind", "seed", "candidate_stage_manifest_path", "source_review_stage_manifest_path", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "stage_kind": {"enum": ["source", "translation"]}, "seed": {"type": "string", "minLength": 1},
+    "candidate_stage_manifest_path": {"type": "string", "minLength": 1},
+    "source_review_stage_manifest_path": {"type": "string", "minLength": 1},
+    "articles_stage_manifest_path": {"type": "string", "minLength": 1},
+    "requirements_stage_manifest_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "semantic_stage_manifest_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "risk_overrides": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["pdf_page", "risk_tier"], "properties": {"pdf_page": {"type": "integer", "minimum": 1}, "risk_tier": {"enum": ["unknown", "ordinary", "engineering", "safety_critical"]}}}},
+    "allow_controlled_test": {"type": "boolean"}
+  }
+}
