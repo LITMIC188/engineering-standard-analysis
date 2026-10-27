@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/review_vault_report.schema.json",
+  "title": "Review Vault operation report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "status", "code", "job_id", "stage_id", "review_vault_root", "target_scope", "bundle_stage_manifest_path", "files", "user_materials", "test_only", "next_steps"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "command": {"enum": ["plan", "apply", "verify", "rollback"]},
+    "status": {"enum": ["complete", "blocked", "rejected", "conflict"]},
+    "code": {"type": "string", "minLength": 1},
+    "job_id": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "minLength": 1},
+    "review_vault_root": {"type": "string", "minLength": 1},
+    "target_scope": {"type": "string", "minLength": 1},
+    "bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "transaction_id": {"type": "string"},
+    "transaction_stage_manifest_path": {"type": "string"},
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "source_path", "sha256", "before_sha256", "action"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1},
+          "source_path": {"type": "string", "minLength": 1},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "before_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "action": {"enum": ["create", "created", "same", "conflict", "removed", "preserved_external", "verified"]}
+        }
+      }
+    },
+    "user_materials": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["path", "review_vault_root", "relative_path", "file_sha256", "readback_sha256", "cli_identity", "transaction_id", "bundle_identity_sha256", "observed_at", "evidence_kind"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "review_vault_root": {"type": "string", "minLength": 1},
+        "relative_path": {"type": "string", "minLength": 1},
+        "file_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "readback_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "cli_identity": {"type": "object", "additionalProperties": false, "required": ["executable", "vault_name", "vault_root"],
+          "properties": {"executable": {"type": "string"}, "vault_name": {"type": "string"}, "vault_root": {"type": "string"}}},
+        "transaction_id": {"type": "string"},
+        "bundle_identity_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "observed_at": {"type": "string", "format": "date-time"},
+        "evidence_kind": {"enum": ["actual", "test_only"]}
+      }}
+    },
+    "test_only": {"type": "boolean"},
+    "next_steps": {"type": "array", "items": {"type": "string"}}
+  }
+}

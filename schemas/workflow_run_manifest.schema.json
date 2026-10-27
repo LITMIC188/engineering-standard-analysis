@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ESA workflow run manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "plan_sha256", "request_sha256", "cache_mode", "status", "nodes", "manifest_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "run_id": {"type": "string", "minLength": 1},
+    "plan_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "cache_mode": {"enum": ["off", "read_write"]},
+    "status": {"enum": ["pending", "running", "complete", "waiting_model", "waiting_human", "failed", "blocked", "stale"]},
+    "nodes": {
+      "type": "array", "items": {"type": "object", "additionalProperties": false,
+        "required": ["node_id", "command_kind", "status", "attempt", "request_sha256", "request_path", "output_paths", "output_sha256", "exit_code", "code"],
+        "properties": {
+          "node_id": {"type": "string", "minLength": 1},
+          "command_kind": {"type": "string", "minLength": 1},
+          "status": {"enum": ["pending", "running", "complete", "waiting_model", "waiting_human", "failed", "blocked", "stale"]},
+          "attempt": {"type": "integer", "minimum": 0},
+          "request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "request_path": {"type": ["string", "null"]},
+          "output_paths": {"type": "object", "additionalProperties": {"type": "string"}},
+          "output_sha256": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+          "exit_code": {"type": ["integer", "null"]},
+          "code": {"type": ["string", "null"]},
+          "cache_status": {"enum": ["hit", "miss", "invalid", "not_cacheable"]},
+          "cache_key": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+          "cache_request_path": {"type": ["string", "null"]},
+          "reused_from": {"type": ["object", "null"], "additionalProperties": false,
+            "required": ["run_id", "node_id", "request_path"],
+            "properties": {"run_id": {"type": "string"}, "node_id": {"type": "string"}, "request_path": {"type": "string"}}},
+          "original_elapsed_ms": {"type": ["integer", "null"], "minimum": 0},
+          "lookup_elapsed_ms": {"type": "integer", "minimum": 0},
+          "adapter_elapsed_ms": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
+    "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

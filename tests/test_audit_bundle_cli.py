@@ -32,7 +32,8 @@ class AuditBundleCliTests(unittest.TestCase):
 
     def prepare_bundle_inputs(self, root: Path, suffix: str = "", field_value: str = "", summary_value: str = "A synthetic source obligation.",
                               source_inputs: tuple[Path,Path,Path,Path] | None = None,
-                              source_mode: str = "ready", source_advance_path: Path | None = None) -> tuple[Path, Path, Path, Path]:
+                              source_mode: str = "ready", source_advance_path: Path | None = None,
+                              applicability_value: str = "unknown", second_item: bool = False) -> tuple[Path, Path, Path, Path]:
         from tests.test_sampling_cli import SamplingCliTests
         sys.path.insert(0,str(ROOT/"scripts"))
         manifest, candidate, review, articles = source_inputs or SamplingCliTests().prepare_chinese_articles(root)
@@ -53,10 +54,15 @@ class AuditBundleCliTests(unittest.TestCase):
         task=json.loads((task_stage.parent/"task.json").read_text(encoding="utf-8"))
         span={"block_id":block["block_id"],"start":0,"end":1,"quote":block["original_text"][:1]}
         result_body={"requirements":[{"block_id":block["block_id"],"source_spans":[span],
-            "summary":summary_value,"requirement_level":"mandatory","applicability":"unknown",
+            "summary":summary_value,"requirement_level":"mandatory","applicability":applicability_value,
             "fields":[{"name":"limit","value":field_value,"source_spans":[span]}],"risk_tier":"engineering",
             "rationale":"Applicability and engineering interpretation remain pending.","topic_id":"topic-audit",
             "test_item_ids":["item-audit"]}]}
+        if second_item:
+            second={**result_body["requirements"][0],"summary":"Independent second item obligation.",
+                "fields":[{"name":"limit","value":"unchanged-second-item","source_spans":[span]}],
+                "test_item_ids":["item-audit-2"]}
+            result_body["requirements"].append(second)
         from job_contract import canonical_json
         digest=hashlib.sha256(canonical_json(result_body)).hexdigest()
         raw={"task_ref":"codex-agent:controlled-fixture","turn_or_call_id":"audit-fixture","model":"fixture-model",
@@ -114,7 +120,7 @@ class AuditBundleCliTests(unittest.TestCase):
     def test_typed_dependencies_render_source_bound_draft_bundle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="esa-audit-bundle-") as temporary:
             root=Path(temporary)
-            manifest,articles,requirements,sampling=self.prepare_bundle_inputs(root)
+            manifest,articles,requirements,sampling=self.prepare_bundle_inputs(root,second_item=True)
             articles=self.add_controlled_translation(root,manifest,articles)
             request=root/"bundle-request.json"
             payload={"schema_version":"1.0","manifest_path":str(manifest),"stage_id":"bundle-audit",
@@ -134,6 +140,29 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertEqual(bundle["provenance"]["model_execution_kind"],["controlled_test"])
             self.assertFalse(bundle["professional_approval"])
             self.assertEqual(bundle["packages"][0]["review_status"],"pending")
+            item=bundle["packages"][0]["items"][0]
+            self.assertEqual(item["item_id"],"item-audit")
+            second_item=next(entry for entry in bundle["packages"][0]["items"] if entry["item_id"]=="item-audit-2")
+            from job_contract import canonical_json
+            self.assertEqual(hashlib.sha256(canonical_json(item["content"])).hexdigest(),item["content_sha256"])
+            self.assertEqual(item["content"]["source_identity"]["source_sha256"],bundle["source_sha256"])
+            self.assertIn("source_spans",item["content"]["requirements"][0])
+            imported_stage=json.loads(requirements.read_text(encoding="utf-8"))
+            task_manifest=Path(next(entry["path"] for entry in imported_stage["inputs"] if entry["role"]=="task_stage_manifest"))
+            task=json.loads((task_manifest.parent/"task.json").read_text(encoding="utf-8"))
+            block=task["blocks"][0]
+            source_projection=next(source for source in item["content"]["source_blocks"] if source["block_id"]==block["block_id"])
+            self.assertEqual(source_projection["source_content_sha256"],hashlib.sha256(block["original_text"].encode("utf-8")).hexdigest())
+            self.assertEqual(source_projection["source_mode"],"ready")
+            self.assertEqual(identity["packages"][0]["items"],bundle["packages"][0]["items"])
+            self.assertTrue(any(exception["type"]=="semantic_not_executed" and exception["status"]=="not_executed"
+                for exception in bundle["packages"][0]["exceptions"]))
+            self.assertTrue(any(exception["type"]=="reference_not_executed" and exception["status"]=="not_executed"
+                for exception in bundle["packages"][0]["exceptions"]))
+            self.assertTrue(any(exception["type"]=="applicability_unknown" and exception["status"]=="open"
+                for exception in bundle["packages"][0]["exceptions"]))
+            self.assertTrue(bundle["quality_epoch"])
+            self.assertEqual(bundle["packages"][0]["quality_epoch"],bundle["quality_epoch"])
             self.assertEqual(bundle["packages"][0]["execution_kind"],"controlled_test")
             self.assertIn("test_only",bundle["packages"][0]["evidence_kind"])
             article_record=json.loads(articles.read_text(encoding="utf-8"))
@@ -192,6 +221,14 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertIn(f"page {pending_block['source']['pdf_page']}",pending_note)
             self.assertIn(pending_block["block_id"],pending_note)
             self.assertIn(pending_requirement["requirement_id"],pending_bundle["packages"][0]["unresolved_requirements"])
+            pending_source_exception=next(exception for exception in pending_bundle["packages"][0]["exceptions"]
+                if exception["type"]=="source_pending_review")
+            self.assertIn(pending_requirement["requirement_id"],pending_source_exception["affected_requirement_ids"])
+            self.assertEqual(pending_source_exception["details"]["required_review_category"],"source_review")
+            self.assertEqual(pending_source_exception["details"]["source_locators"][0]["block_id"],pending_block["block_id"])
+            self.assertEqual(pending_source_exception["details"]["source_locators"][0]["source_metadata"],pending_block["source"])
+            pending_item=pending_bundle["packages"][0]["items"][0]
+            self.assertEqual(pending_item["content"]["source_blocks"][0]["source_mode"],"pending_review")
             self.assertFalse(pending_bundle["professional_approval"])
             self.assertEqual(identity["packages"][0]["stable_id"],bundle["packages"][0]["stable_id"])
             note=next((stage/"staging"/"packages").rglob("*.md")).read_text(encoding="utf-8")
@@ -201,14 +238,46 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertTrue((stage/"staging"/"packages.base").is_file())
             sys.path.insert(0,str(ROOT/"scripts"))
             from audit_bundle import load_bundle_stage
+            from workflow_contract import WorkflowError
             loaded=load_bundle_stage(stage/"stage-manifest.json",allow_controlled_test=True)
             self.assertEqual(loaded["bundle"],bundle)
+            self.assertEqual(loaded["packages"][0]["items"],bundle["packages"][0]["items"])
+            self.assertEqual(loaded["packages"][0]["exceptions"],bundle["packages"][0]["exceptions"])
             self.assertTrue(loaded["test_only"])
+            repeat_request=root/"bundle-request-repeat.json"
+            repeat_request.write_text(json.dumps({**payload,"stage_id":"bundle-audit-repeat"}),encoding="utf-8")
+            repeated_stage_result=self.invoke("render","--request",str(repeat_request))
+            self.assertEqual(repeated_stage_result.returncode,0,repeated_stage_result.stdout+repeated_stage_result.stderr)
+            repeated_bundle=json.loads((manifest.parent/"workflow-stages"/"bundle-audit-repeat"/"bundle-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(repeated_bundle["packages"][0]["package_version"],bundle["packages"][0]["package_version"])
+            self.assertEqual(repeated_bundle["packages"][0]["items"][0]["content_sha256"],item["content_sha256"])
+            from workflow_contract import build_workflow_stage_record, commit_workflow_stage, resolve_workflow_stage_directory, validate_workflow_job
+            old_outputs={name:path.read_bytes() for name,path in loaded["files"].items()}
+            old_manifest=json.loads(old_outputs["bundle-manifest.json"])
+            old_manifest["quality_epoch"]="0"*64
+            old_outputs["bundle-manifest.json"]=canonical_json(old_manifest)
+            old_identity=json.loads(old_outputs["identity-map.json"])
+            old_identity["quality_epoch"]="0"*64
+            old_outputs["identity-map.json"]=canonical_json(old_identity)
+            old_request=json.loads(old_outputs["bundle-request.json"])
+            old_request["stage_id"]="bundle-audit-old-epoch"
+            old_outputs["bundle-request.json"]=canonical_json(old_request)
+            old_job=validate_workflow_job(manifest)
+            old_record=build_workflow_stage_record(job=old_job,stage_id=old_request["stage_id"],stage_type="audit_bundle",
+                request=old_request,inputs=loaded["stage"]["manifest"]["inputs"],outputs=[{"path":name,
+                    "sha256":hashlib.sha256(data).hexdigest()} for name,data in sorted(old_outputs.items())])
+            old_stage_dir=resolve_workflow_stage_directory(old_job,old_request["stage_id"])
+            commit_workflow_stage(stage_dir=old_stage_dir,record=old_record,output_bytes=old_outputs)
+            old_stage=old_stage_dir
+            with self.assertRaises(WorkflowError) as old_epoch:
+                load_bundle_stage(old_stage/"stage-manifest.json",allow_controlled_test=True)
+            self.assertEqual(old_epoch.exception.code,"bundle_quality_epoch_mismatch")
             from audit_bundle import _make_packages
             from draft_articles import load_articles_stage
             from requirements_draft import load_requirements_stage
             from sampling import load_sampling_stage
             from workflow_contract import validate_workflow_job
+            from quality_control import assert_quality_consumable
             article_data=load_articles_stage(articles,allow_controlled_test=True)
             requirement_data=load_requirements_stage(requirements,allow_controlled_test=True)
             sampling_data=load_sampling_stage(sampling,allow_controlled_test=True)
@@ -216,12 +285,21 @@ class AuditBundleCliTests(unittest.TestCase):
                 "category":"obligation","rationale":"A checked semantic finding remains for professional review."}
             semantic={"input_kind":"synthetic","execution_kind":"controlled_test","test_only":True,
                 "evidence_kind":"test_only","affected_package_ids":["topic-audit"],"_check_kind":"semantic",
-                "_cards":[finding_card],"_unresolved_block_ids":[]}
+                "_cards":[finding_card,{"category":"unlocated global card"}],
+                "_unresolved_block_ids":[requirement_data["requirements"]["requirements"][0]["block_id"]]}
             semantic_report,_,_=_make_packages(validate_workflow_job(manifest),article_data,[requirement_data],
-                sampling_data,[semantic],[])
+                sampling_data,[semantic],[hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (articles,requirements,sampling)],
+                quality_epoch=assert_quality_consumable(manifest,stage_kind="staging"))
             self.assertEqual(semantic_report["packages"][0]["semantic_status"],"open")
             self.assertTrue(semantic_report["packages"][0]["open_card_ids"])
-            from workflow_contract import WorkflowError
+            self.assertTrue(any(exception["type"]=="semantic_card" and exception["status"]=="open"
+                for exception in semantic_report["packages"][0]["exceptions"]))
+            self.assertTrue(any(exception["type"]=="semantic_unresolved" and exception["status"]=="open"
+                for exception in semantic_report["packages"][0]["exceptions"]))
+            unlocated=next(exception for exception in semantic_report["packages"][0]["exceptions"]
+                if exception["type"]=="semantic_card" and exception["details"]["card"].get("category")=="unlocated global card")
+            self.assertEqual(unlocated["affected_item_ids"],semantic_report["packages"][0]["item_ids"])
             with self.assertRaises(WorkflowError) as denied:
                 load_bundle_stage(stage/"stage-manifest.json")
             self.assertEqual(denied.exception.code,"controlled_test_forbidden")
@@ -251,9 +329,10 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertEqual(with_cards["packages"][0]["reference_status"],"open",json.dumps(with_cards,ensure_ascii=False))
             self.assertEqual(with_cards["optional_checks"]["reference"],"pending_review")
             self.assertTrue(any(card["kind"]=="reference" for card in with_cards["cards"]))
+            self.assertTrue(any(exception["type"]=="reference_card" for exception in with_cards["packages"][0]["exceptions"]))
             repeated=self.invoke("render","--request",str(request))
             self.assertEqual(json.loads(repeated.stdout)["code"],"idempotent")
-            manifest2,articles2,requirements2,sampling2=self.prepare_bundle_inputs(root,"-changed","new field content",
+            manifest2,articles2,requirements2,sampling2=self.prepare_bundle_inputs(root,"-changed","new field content",second_item=True,
                 source_inputs=(manifest,manifest.parent/"source-stages"/"text-sampling"/"stage-manifest.json",
                  manifest.parent/"source-stages"/"review-sampling"/"stage-manifest.json",articles))
             request2=root/"bundle-request-changed.json"
@@ -265,6 +344,10 @@ class AuditBundleCliTests(unittest.TestCase):
             changed_bundle=json.loads((manifest2.parent/"workflow-stages"/"bundle-audit-changed"/"bundle-manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(changed_bundle["packages"][0]["stable_id"],bundle["packages"][0]["stable_id"])
             self.assertNotEqual(changed_bundle["packages"][0]["package_version"],bundle["packages"][0]["package_version"])
+            self.assertNotEqual(changed_bundle["packages"][0]["items"][0]["content_sha256"],item["content_sha256"])
+            changed_second=next(entry for entry in changed_bundle["packages"][0]["items"] if entry["item_id"]=="item-audit-2")
+            self.assertEqual(changed_second["content_sha256"],second_item["content_sha256"],
+                "an unrelated item must retain its content hash when the first item changes")
             self.assertTrue((stage/"staging"/"packages"/bundle["packages"][0]["stable_id"]/
                 f"{bundle['packages'][0]['package_version']}.md").is_file(),"a newer package version must preserve the earlier version")
             staged_note=next((stage/"staging"/"packages").rglob("*.md"))
@@ -286,7 +369,8 @@ class AuditBundleCliTests(unittest.TestCase):
             manifest3,articles3,requirements3,sampling3=self.prepare_bundle_inputs(root,"-reinterpreted","changed field and summary",
                 "A materially changed interpretation of the same test item.",
                 source_inputs=(manifest,manifest.parent/"source-stages"/"text-sampling"/"stage-manifest.json",
-                    manifest.parent/"source-stages"/"review-sampling"/"stage-manifest.json",articles))
+                    manifest.parent/"source-stages"/"review-sampling"/"stage-manifest.json",articles),
+                applicability_value="applicable",second_item=True)
             reinterpreted_request=root/"bundle-request-reinterpreted.json"
             reinterpreted_request.write_text(json.dumps({**payload,"stage_id":"bundle-audit-reinterpreted",
                 "articles_stage_manifest_path":str(articles3),"requirements_stage_manifest_paths":[str(requirements3)],
@@ -305,6 +389,8 @@ class AuditBundleCliTests(unittest.TestCase):
             ambiguous_map=json.loads((manifest.parent/"workflow-stages"/"bundle-audit-ambiguous-item"/"identity-map.json").read_text(encoding="utf-8"))
             self.assertIn("test_item_id_ambiguous_requirement",{conflict["reason"] for conflict in ambiguous_map["conflicts"]})
             self.assertEqual(ambiguous_map["packages"],[])
+            self.assertTrue(any(exception["type"]=="identity_conflict" and exception["status"]=="conflict"
+                for exception in ambiguous_map["exceptions"]))
             foreign_root=root/"foreign-job"
             foreign_root.mkdir()
             from tests.test_sampling_cli import SamplingCliTests

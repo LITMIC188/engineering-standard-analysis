@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/review_vault_transaction_manifest.schema.json",
+  "title": "Review Vault transaction ownership manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "transaction_id", "state", "job_id", "bundle_stage_manifest_path", "review_vault_root", "target_scope", "vault_name", "files", "created_directories", "test_only", "provenance"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "transaction_id": {"type": "string", "minLength": 1},
+    "state": {"enum": ["committed", "blocked", "rolled_back", "conflict"]},
+    "job_id": {"type": "string", "minLength": 1},
+    "bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "review_vault_root": {"type": "string", "minLength": 1},
+    "target_scope": {"type": "string", "minLength": 1},
+    "vault_name": {"type": "string", "minLength": 1},
+    "journal_path": {"type": "string", "minLength": 1},
+    "journal_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "files": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["path", "source_path", "sha256", "before_sha256", "action"],
+      "properties": {"path": {"type": "string", "minLength": 1}, "source_path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "before_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+        "action": {"enum": ["created", "same"]}}}},
+    "created_directories": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "test_only": {"type": "boolean"},
+    "provenance": {"type": "object", "required": ["input_kind", "execution_kind"], "additionalProperties": false,
+      "properties": {"input_kind": {"enum": ["synthetic", "user_provided"]},
+        "execution_kind": {"enum": ["actual_local", "controlled_test"]}}}
+  }
+}
