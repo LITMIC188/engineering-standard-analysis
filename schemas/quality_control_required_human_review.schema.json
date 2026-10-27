@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "scope", "required_item_ids", "required_categories_by_item", "review_status"],
+  "properties": {"schema_version": {"const": "1.0"}, "scope": {"const": "full_population"}, "required_item_ids": {"type": "array", "items": {"type": "string"}}, "required_categories_by_item":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["item_id","required_categories"],"properties":{"item_id":{"type":"string"},"required_categories":{"type":"array","uniqueItems":true,"items":{"enum":["source_review","translation_review","engineering_review","safety_review","reference_review"]}}}}}, "review_status": {"const": "awaiting_itemized_review"}}
+}

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "purpose", "status", "stage_kind", "pause_event_refs", "population_sha256", "population_ids", "items", "recheck_tool", "resolution_eligible"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "purpose": {"const": "diagnostic_recheck"}, "status": {"enum": ["awaiting_human_review", "unresolved", "new_defect", "waiting_model"]},
+    "stage_kind": {"enum": ["source", "translation"]},
+    "pause_event_refs": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["event_id", "event_sha256"], "properties": {"event_id": {"type": "string"}, "event_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}},
+    "population_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "population_ids": {"type": "array", "items": {"type": "string"}},
+    "items": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item_id", "status", "reason", "checks"], "properties": {"item_id": {"type": "string"}, "status": {"enum": ["clear", "defect", "unresolved"]}, "reason": {"type": "string"}, "checks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["rule", "status", "finding_ids"], "properties": {"rule": {"type": "string"}, "status": {"enum": ["clear", "defect", "unresolved"]}, "finding_ids": {"type": "array", "items": {"type": "string"}}}}}}}},
+    "recheck_tool": {"type": "object", "additionalProperties": false, "required": ["name", "version", "rule_signature"], "properties": {"name": {"const": "quality_control"}, "version": {"const": "1.0"}, "rule_signature": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+    "resolution_eligible": {"type": "boolean"},
+    "model_recheck": {"type": "object"},
+    "accepted_revision": {"oneOf": [
+      {"type":"object","additionalProperties":false,"required":["kind","path","sha256","content_sha256","item_content_sha256","input_kind","execution_kind","evidence_kind","test_only","source_basis_manifest_sha256"],"properties":{"kind":{"const":"translation_candidate"},"path":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"content_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"item_content_sha256":{"$ref":"#/$defs/item_hashes"},"input_kind":{"enum":["synthetic","user_provided"]},"execution_kind":{"enum":["actual_local","controlled_test"]},"evidence_kind":{"enum":["actual","test_only"]},"test_only":{"type":"boolean"},"source_basis_manifest_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},
+      {"type":"object","additionalProperties":false,"required":["kind","manifest_path","manifest_sha256","candidates_sha256","content_sha256","item_content_sha256","input_kind","execution_kind","evidence_kind","test_only"],"properties":{"kind":{"const":"source_candidate"},"manifest_path":{"type":"string"},"manifest_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"candidates_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"content_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"item_content_sha256":{"$ref":"#/$defs/item_hashes"},"input_kind":{"enum":["synthetic","user_provided"]},"execution_kind":{"enum":["actual_local","controlled_test"]},"evidence_kind":{"enum":["actual","test_only"]},"test_only":{"type":"boolean"}}}
+    ]}
+  }
+  ,"$defs":{"item_hashes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["item_id","sha256"],"properties":{"item_id":{"type":"string"},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}}
+}

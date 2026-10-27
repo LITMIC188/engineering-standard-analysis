@@ -15,6 +15,7 @@
     "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],
     "draft_articles": ["source.md", "zh.md", "bilingual.md", "translation-report.json"],
     "requirements_export": ["task.json", "task.md", "task-status.json"],
-    "requirements_import": ["result.json", "import-report.json", "requirements.json", "risk-queue.json", "package-candidates.json", "preview.md"]
+    "requirements_import": ["result.json", "import-report.json", "requirements.json", "risk-queue.json", "package-candidates.json", "preview.md"],
+    "quality_recheck": ["recheck-report.json", "required-human-review.json", "rules-manifest.json"]
   }
 }

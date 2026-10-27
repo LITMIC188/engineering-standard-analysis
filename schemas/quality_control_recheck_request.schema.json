@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "stage_kind", "pause_event_ids", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "stage_kind": {"enum": ["source", "translation"]},
+    "pause_event_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"}},
+    "revision_candidate_path": {"type": "string", "minLength": 1},
+    "model_task_id": {"type": "string", "minLength": 1},
+    "expected_model_producer": {"type": "object", "additionalProperties": false, "required": ["model", "effort", "role"], "properties": {"model": {"type": "string", "minLength": 1}, "effort": {"type": "string", "minLength": 1}, "role": {"type": "string", "minLength": 1}}},
+    "model_task_stage_manifest_path": {"type": "string", "minLength": 1},
+    "model_result_path": {"type": "string", "minLength": 1},
+    "allow_controlled_test": {"type": "boolean"}
+  },
+  "allOf": [
+    {"if": {"required": ["model_task_id"]}, "then": {"required": ["expected_model_producer"]}},
+    {"if": {"required": ["expected_model_producer"]}, "then": {"required": ["model_task_id"]}},
+    {"if": {"required": ["model_task_stage_manifest_path"]}, "then": {"required": ["model_result_path"]}},
+    {"if": {"required": ["model_result_path"]}, "then": {"required": ["model_task_stage_manifest_path"]}}
+  ]
+}
