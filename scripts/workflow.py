@@ -1,0 +1,857 @@
+"""Run a fixed, source-bound workflow DAG through the public local CLIs."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+
+from job_contract import (
+    ContractError,
+    canonical_json,
+    hash_file,
+    is_link_or_reparse,
+    is_within,
+    load_json,
+    resolve_local_path,
+    validate_job_manifest,
+    validate_policy,
+)
+from workflow_contract import WorkflowError, load_workflow_request, validate_workflow_stage
+
+
+EXIT = {"complete": 0, "pending": 0, "waiting_model": 2, "waiting_human": 2,
+        "blocked": 2, "failed": 3, "stale": 4, "rejected": 3}
+STATES = {"pending", "running", "complete", "waiting_model", "waiting_human", "failed", "blocked", "stale"}
+
+
+# command_kind -> fixed script, subcommand, request schema, output/validator family.
+ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
+    "register_pdf": ("job_preflight.py", "register", "job_preflight_request", "registration"),
+    "source_text": ("source_text.py", None, "source_text_request", "source_text"),
+    "source_ocr": ("source_ocr.py", None, "source_ocr_request", "source_ocr"),
+    "source_review": ("source_review.py", None, "source_review_request", "source_review"),
+    "source_advance": ("source_advance.py", "advance", "source_advance_request", "source_advance"),
+    "source_advance_validate": ("source_advance.py", "validate", "source_advance_validate_request", "source_advance_validate"),
+    "translation_export": ("workflow_task.py", "export", "workflow_export_request", "task_export"),
+    "translation_import": ("workflow_task.py", "import", "workflow_import_request", "task_import"),
+    "requirements_export": ("requirements_draft.py", "export", "requirements_draft_export_request", "requirements_export"),
+    "requirements_import": ("requirements_draft.py", "import", "requirements_draft_import_request", "requirements_import"),
+    "articles_build": ("draft_articles.py", "build", "draft_articles_request", "articles"),
+    "semantic_export": ("semantic_review.py", "export", "semantic_review_export_request", "semantic_export"),
+    "semantic_import": ("semantic_review.py", "import", "semantic_review_import_request", "semantic_import"),
+    "sampling_plan": ("sampling.py", "plan", "sampling_request", "sampling"),
+    "reference_check": ("reference_check.py", "check", "reference_check_request", "reference"),
+    "audit_bundle_render": ("audit_bundle.py", "render", "audit_bundle_request", "audit_bundle"),
+    "historical_import": ("historical_import.py", "import", "historical_import_request", "historical"),
+    "activity_report": ("activity.py", "report", "activity_report_request", "activity_report"),
+    "goldset_export": ("goldset.py", "export", "goldset_export_request", "goldset_export"),
+    "goldset_freeze": ("goldset.py", "freeze", "goldset_freeze_request", "goldset_freeze"),
+    "goldset_evaluate": ("goldset.py", "evaluate", "goldset_evaluate_request", "goldset_evaluate"),
+    "quality_record": ("quality_control.py", "record", "quality_control_record_request", "quality_record"),
+    "quality_status": ("quality_control.py", "status", "quality_control_status_request", "quality_status"),
+    "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
+}
+UNAVAILABLE = {
+    "quality_recheck", "quality_resume", "review_vault_plan",
+    "review_vault_apply", "review_vault_verify", "review_vault_rollback", "package_review_submit",
+    "package_review_status", "workflow_cache_inspect", "review_impact_compare",
+}
+
+STAGE_TYPES = {
+    "task_export": "task_export", "task_import": "task_import",
+    "requirements_export": "requirements_export", "requirements_import": "requirements_import",
+    "articles": "draft_articles", "semantic_export": "semantic_export", "semantic_import": "semantic_import",
+    "sampling": "sampling", "reference": "reference_check", "audit_bundle": "audit_bundle",
+    "historical": "historical_import",
+    "goldset_export": "goldset_export", "goldset_freeze": "goldset_freeze", "goldset_evaluate": "goldset_evaluate",
+}
+SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
+                      "source_advance": "source_advance"}
+
+
+class WorkflowFailure(Exception):
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+def _sha(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _self_hash(value: dict[str, Any]) -> str:
+    return _sha(canonical_json({key: item for key, item in value.items() if key != "manifest_sha256"}))
+
+
+def _schema(value: dict[str, Any], name: str) -> None:
+    path = Path(__file__).resolve().parents[1] / "schemas" / f"{name}.schema.json"
+    try:
+        import jsonschema
+        jsonschema.Draft202012Validator(load_json(path), format_checker=jsonschema.FormatChecker()).validate(value)
+    except ImportError as error:
+        raise WorkflowFailure("schema_validator_unavailable") from error
+    except Exception as error:
+        if error.__class__.__module__.startswith("jsonschema"):
+            raise WorkflowFailure("invalid_request_schema", name) from error
+        raise
+
+
+def _safe_component(value: str, field: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value) or value.endswith((".", " ")):
+        raise WorkflowFailure("invalid_path_component", field)
+    if value.split(".", 1)[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        raise WorkflowFailure("invalid_path_component", field)
+    return value
+
+
+def _job_scope(request: dict[str, Any]) -> tuple[Path, Path, dict[str, Any]]:
+    policy_path = resolve_local_path(request["policy_path"], require_exists=True)
+    job_root = resolve_local_path(request["job_root"], require_exists=True)
+    if not policy_path.is_file() or not job_root.is_dir():
+        raise WorkflowFailure("invalid_job_scope")
+    policy = load_json(policy_path)
+    roots = validate_policy(policy)
+    if job_root not in roots["job_roots"]:
+        raise WorkflowFailure("job_root_not_allowed")
+    if any(_overlap(job_root, protected) for protected in roots["production_roots"] + roots["review_vault_roots"]):
+        raise WorkflowFailure("unsafe_job_root")
+    return job_root, policy_path, {"policy": policy, "roots": roots, "policy_sha256": hash_file(policy_path)}
+
+
+def _overlap(left: Path, right: Path) -> bool:
+    return is_within(left, right) or is_within(right, left)
+
+
+def _run_dir(job_root: Path, run_id: str) -> Path:
+    root = job_root / "workflow-runs"
+    target = root / _safe_component(run_id, "run_id")
+    if any(is_link_or_reparse(path) for path in (root, target)):
+        raise WorkflowFailure("unsafe_run_path")
+    if root.exists() and not root.is_dir():
+        raise WorkflowFailure("unsafe_run_path")
+    if not is_within(target, job_root):
+        raise WorkflowFailure("unsafe_run_path")
+    return target
+
+
+def _dag(request: dict[str, Any]) -> list[dict[str, Any]]:
+    nodes = request["nodes"]
+    by_id: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        node_id = _safe_component(node["node_id"], "node_id")
+        if node_id in by_id:
+            raise WorkflowFailure("duplicate_node_id")
+        if node["command_kind"] not in ADAPTERS and node["command_kind"] not in UNAVAILABLE:
+            raise WorkflowFailure("unknown_command_kind")
+        by_id[node_id] = node
+    indegree = {node_id: 0 for node_id in by_id}
+    downstream: dict[str, list[str]] = {node_id: [] for node_id in by_id}
+    for node_id, node in by_id.items():
+        for dependency in node["depends_on"]:
+            if dependency not in by_id or dependency == node_id:
+                raise WorkflowFailure("unknown_dependency")
+            indegree[node_id] += 1
+            downstream[dependency].append(node_id)
+        for reference in node["input_refs"]:
+            if reference["node_id"] not in by_id or reference["node_id"] not in node["depends_on"]:
+                raise WorkflowFailure("invalid_input_reference")
+    order = [node["node_id"] for node in nodes if indegree[node["node_id"]] == 0]
+    sorted_ids: list[str] = []
+    while order:
+        current = order.pop(0)
+        sorted_ids.append(current)
+        for child in downstream[current]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                order.append(child)
+    if len(sorted_ids) != len(nodes):
+        raise WorkflowFailure("cyclic_workflow")
+    return [by_id[node_id] for node_id in sorted_ids]
+
+
+def _registration_path_for(node: dict[str, Any], request: dict[str, Any], root_manifest: Path | None) -> Path:
+    if node["command_kind"] == "register_pdf":
+        job_req = node["request"]
+        return Path(job_req["job_root"]) / job_req["job_id"] / "manifest.json"
+    if root_manifest is not None:
+        return root_manifest
+    for ancestor in request["nodes"]:
+        if ancestor["command_kind"] == "register_pdf":
+            job_req = ancestor["request"]
+            return Path(job_req["job_root"]) / job_req["job_id"] / "manifest.json"
+    raise WorkflowFailure("registration_required")
+
+
+def _output_paths(node: dict[str, Any], manifest_path: Path) -> dict[str, Path]:
+    kind = node["command_kind"]
+    if kind == "register_pdf":
+        job_req = node["request"]
+        job = Path(job_req["job_root"]) / job_req["job_id"]
+        return {name: job / name for name in ("manifest.json", "capabilities.json", "preflight-report.json")}
+    if kind in SOURCE_STAGE_TYPES:
+        stage_id = node["request"].get("stage_id")
+        if not isinstance(stage_id, str):
+            return {}
+        stage_dir = manifest_path.parent / "source-stages" / _safe_component(stage_id, "stage_id")
+        return {"stage-manifest.json": stage_dir / "stage-manifest.json"}
+    if kind == "quality_record":
+        event_id = _safe_component(node["request"].get("event_id", ""), "event_id")
+        event_dir = manifest_path.parent / "control-events" / event_id
+        return {"event.json": event_dir / "event.json", "manifest.json": event_dir / "manifest.json"}
+    if kind == "activity_report":
+        target = resolve_local_path(node["request"]["output_path"])
+        if not is_within(target, manifest_path.parent.parent):
+            raise WorkflowFailure("unsafe_activity_report_target")
+        return {"activity-report.json": target}
+    if kind not in ADAPTERS:
+        return {}
+    stage_id = node["request"].get("stage_id")
+    if not isinstance(stage_id, str):
+        return {}
+    stage_dir = manifest_path.parent / "workflow-stages" / _safe_component(stage_id, "stage_id")
+    paths = {"stage-manifest.json": stage_dir / "stage-manifest.json"}
+    registry_path = Path(__file__).resolve().parents[1] / "schemas" / "workflow_stage_registry.json"
+    stage_type = STAGE_TYPES.get(ADAPTERS[kind][3])
+    if stage_type:
+        try:
+            registry = load_json(registry_path)["workflow_stages"]
+            for output in registry.get(stage_type, []):
+                paths[output] = stage_dir / output
+        except (KeyError, TypeError):
+            pass
+    return paths
+
+
+def _reference_path(node: dict[str, Any], output_name: str, manifest_path: Path) -> Path:
+    paths = _output_paths(node, manifest_path)
+    path = paths.get(output_name)
+    if path is None:
+        raise WorkflowFailure("unknown_output_reference")
+    return path
+
+
+def _bind_request(node: dict[str, Any], outputs: dict[str, dict[str, str]], request_nodes: dict[str, dict[str, Any]],
+                  manifest_path: Path | None, *, attempt: int = 1) -> dict[str, Any]:
+    value = copy.deepcopy(node["request"])
+    for reference in node["input_refs"]:
+        source_id = reference["node_id"]
+        source_node = request_nodes[source_id]
+        source_paths = outputs.get(source_id)
+        if source_paths and reference["output_name"] in source_paths:
+            resolved = source_paths[reference["output_name"]]
+        else:
+            source_manifest = _registration_path_for(source_node, {"nodes": list(request_nodes.values())}, manifest_path)
+            resolved = str(_reference_path(source_node, reference["output_name"], Path(source_manifest)))
+        pointer = reference["target_field"].lstrip("/").split("/")
+        if len(pointer) == 1:
+            field = pointer[0].replace("~1", "/").replace("~0", "~")
+            current = value.get(field)
+            if isinstance(current, list):
+                if resolved not in current:
+                    current.append(resolved)
+            else:
+                value[field] = resolved
+        elif len(pointer) == 2 and pointer[1].isdigit():
+            field = pointer[0].replace("~1", "/").replace("~0", "~")
+            current = value.get(field)
+            if not isinstance(current, list):
+                raise WorkflowFailure("invalid_input_reference")
+            index = int(pointer[1])
+            if index >= len(current):
+                raise WorkflowFailure("invalid_input_reference")
+            current[index] = resolved
+        else:
+            raise WorkflowFailure("invalid_input_reference")
+    if manifest_path is not None and "manifest_path" in value and node["command_kind"] != "register_pdf":
+        explicitly_referenced = any(reference["target_field"] == "/manifest_path" for reference in node["input_refs"])
+        if not explicitly_referenced:
+            supplied = resolve_local_path(value["manifest_path"])
+            if supplied != manifest_path:
+                raise WorkflowFailure("manifest_path_mismatch")
+        value["manifest_path"] = str(manifest_path)
+    if attempt > 1 and isinstance(value.get("stage_id"), str):
+        base = value["stage_id"][: max(1, 72 - len(str(attempt)))]
+        value["stage_id"] = f"{base}-r{attempt}"
+    return value
+
+
+def _validate_plan_inputs(request: dict[str, Any], order: list[dict[str, Any]], job_root: Path,
+                          root_manifest: Path | None) -> tuple[Path, list[dict[str, Any]]]:
+    node_map = {node["node_id"]: node for node in order}
+    registration_nodes = [node for node in order if node["command_kind"] == "register_pdf"]
+    if root_manifest is None and len(registration_nodes) != 1:
+        raise WorkflowFailure("registration_required")
+    if root_manifest is not None:
+        registration = validate_job_manifest(root_manifest)
+        if Path(registration["manifest"]["job_dir"]).parent != job_root:
+            raise WorkflowFailure("job_root_mismatch")
+    manifest_path = root_manifest or _registration_path_for(registration_nodes[0], request, None)
+    if Path(manifest_path).parent.parent != job_root:
+        raise WorkflowFailure("job_root_mismatch")
+    predicted: dict[str, dict[str, str]] = {}
+    for node in order:
+        kind = node["command_kind"]
+        if kind in UNAVAILABLE:
+            continue
+        adapter = ADAPTERS[kind]
+        node_request = _bind_request(node, predicted, node_map, manifest_path)
+        if kind == "register_pdf":
+            if node_request.get("job_root") != str(job_root) or Path(node_request.get("policy_path", "")) != Path(request["policy_path"]):
+                raise WorkflowFailure("registration_scope_mismatch")
+        else:
+            if kind == "activity_report":
+                report = _bind_request(node, predicted, node_map, manifest_path)
+                _schema(report, adapter[2])
+                run_descriptors = [*report["baseline_runs"], *report["candidate_runs"]]
+                for descriptor in run_descriptors:
+                    candidate_manifest = resolve_local_path(descriptor["manifest_path"], require_exists=True)
+                    registered = validate_job_manifest(candidate_manifest)
+                    if Path(registered["manifest"]["job_dir"]).parent != job_root:
+                        raise WorkflowFailure("job_root_mismatch")
+                target = resolve_local_path(report["output_path"])
+                if not is_within(target, job_root):
+                    raise WorkflowFailure("unsafe_activity_report_target")
+                predicted[node["node_id"]] = {"activity-report.json": str(target)}
+                continue
+            if node_request.get("manifest_path") != str(manifest_path):
+                raise WorkflowFailure("registration_reference_required")
+        _schema(node_request, adapter[2])
+        outputs = _output_paths({**node, "request": node_request}, manifest_path)
+        predicted[node["node_id"]] = {name: str(path) for name, path in outputs.items()}
+    return Path(manifest_path), order
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_reparse(path.parent) or is_link_or_reparse(path):
+        raise WorkflowFailure("unsafe_run_path")
+    temp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    try:
+        with temp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    except FileExistsError as error:
+        raise WorkflowFailure("run_write_conflict") from error
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _new_run_record(request: dict[str, Any], plan_hash: str, request_hash: str) -> dict[str, Any]:
+    record = {"schema_version": "1.0", "run_id": request["run_id"], "plan_sha256": plan_hash,
+        "request_sha256": request_hash, "cache_mode": "off", "status": "pending", "nodes": [
+            {"node_id": node["node_id"], "command_kind": node["command_kind"], "status": "pending", "attempt": 0,
+             "request_sha256": _sha(canonical_json(node["request"])), "request_path": None,
+             "output_paths": {}, "output_sha256": {},
+             "exit_code": None, "code": None}
+            for node in request["nodes"]]}
+    record["manifest_sha256"] = _self_hash(record)
+    return record
+
+
+def _save_run(path: Path, record: dict[str, Any]) -> None:
+    record["manifest_sha256"] = _self_hash(record)
+    _schema(record, "workflow_run_manifest")
+    _atomic_write(path, canonical_json(record))
+
+
+def _load_run(run_dir: Path, request: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    plan_path = run_dir / "plan.json"
+    manifest_path = run_dir / "run-manifest.json"
+    if not plan_path.is_file() or not manifest_path.is_file() or is_link_or_reparse(plan_path) or is_link_or_reparse(manifest_path):
+        raise WorkflowFailure("run_incomplete")
+    plan_bytes = plan_path.read_bytes()
+    plan = load_json(plan_path)
+    record = load_json(manifest_path)
+    if plan != request or _sha(plan_bytes) != record.get("plan_sha256") or record.get("request_sha256") != _sha(canonical_json(request)):
+        raise WorkflowFailure("run_request_mismatch")
+    if record.get("manifest_sha256") != _self_hash(record):
+        raise WorkflowFailure("run_manifest_corrupt")
+    _schema(record, "workflow_run_manifest")
+    return plan, record
+
+
+def _plan(request_path: Path) -> int:
+    request = load_workflow_request(request_path, "workflow_request")
+    root, _, policy_info = _job_scope(request)
+    _safe_component(request["run_id"], "run_id")
+    if request.get("cache_mode") != "off":
+        raise WorkflowFailure("cache_mode_unavailable")
+    order = _dag(request)
+    root_manifest = resolve_local_path(request["manifest_path"], require_exists=True) if request.get("manifest_path") else None
+    manifest_path, order = _validate_plan_inputs(request, order, root, root_manifest)
+    # Every bootstrap source remains outside every configured output or protected scope.
+    for node in order:
+        if node["command_kind"] == "register_pdf":
+            source = resolve_local_path(node["request"]["source_pdf"], require_exists=True)
+            if not source.is_file() or source.suffix.lower() != ".pdf":
+                raise WorkflowFailure("invalid_source_pdf")
+            if any(_overlap(source.parent, configured) for scope in ("job_roots", "production_roots", "review_vault_roots")
+                   for configured in policy_info["roots"][scope]):
+                raise WorkflowFailure("source_scope_overlap")
+    run_dir = _run_dir(root, request["run_id"])
+    request_hash = _sha(canonical_json(request))
+    if run_dir.exists():
+        _, old = _load_run(run_dir, request)
+        return _response("complete", "plan_idempotent", request, old, run_dir)
+    run_dir.mkdir(parents=True)
+    plan_bytes = canonical_json(request)
+    _atomic_write(run_dir / "plan.json", plan_bytes)
+    record = _new_run_record(request, _sha(plan_bytes), request_hash)
+    _save_run(run_dir / "run-manifest.json", record)
+    return _response("complete", "planned", request, record, run_dir)
+
+
+def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manifest_path: Path) -> dict[str, str]:
+    kind = node["command_kind"]
+    adapter = ADAPTERS.get(kind)
+    if adapter is None:
+        return {}
+    family = adapter[3]
+    if family == "registration":
+        typed = validate_job_manifest(manifest_path)
+        return {name: hash_file(path) for name, path in {
+            "manifest.json": manifest_path,
+            "capabilities.json": manifest_path.parent / "capabilities.json",
+            "preflight-report.json": manifest_path.parent / "preflight-report.json",
+        }.items()}
+    request = node.get("request", {})
+    if family == "quality_status":
+        from quality_control import resolve_quality_control
+        result = resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
+        snapshot = {"status": "complete", "code": "status", "paused": result["paused"],
+                    "stage_kind": result["stage_kind"], "quality_epoch": result["quality_epoch"],
+                    "events": result["events"], "pause_event_ids": [event["event_id"] for event in result["pause_events"]]}
+        response_path = Path(node_record["request_path"]).parent / "response.json"
+        response = load_json(response_path) if response_path.is_file() else {}
+        if not response_path.is_file() or any(response.get(key) != value for key, value in snapshot.items()):
+            raise WorkflowFailure("completed_output_changed")
+        return {"response.json": hash_file(response_path)}
+    if family == "quality_record":
+        from quality_control import resolve_quality_control
+        resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
+        paths = _output_paths(node, manifest_path)
+        return {name: hash_file(path) for name, path in paths.items() if path.is_file()}
+    if family == "activity_record":
+        _replay_fixed_request(kind, node_record)
+        response_path = Path(node_record["request_path"]).parent / "response.json"
+        return {"response.json": hash_file(response_path)}
+    if family == "activity_report":
+        _replay_fixed_request(kind, node_record)
+        path = _output_paths({**node, "request": request}, manifest_path)["activity-report.json"]
+        return {"activity-report.json": hash_file(path)}
+    stage_id = request.get("stage_id")
+    if not isinstance(stage_id, str):
+        return {}
+    if family in SOURCE_STAGE_TYPES:
+        stage_manifest = manifest_path.parent / "source-stages" / stage_id / "stage-manifest.json"
+        from source_contract import validate_stage
+        stage = validate_stage(stage_manifest, expected_stage_type=SOURCE_STAGE_TYPES[family])
+        if family == "source_review":
+            from source_review import load_review_stage
+            load_review_stage(stage_manifest)
+        elif family == "source_advance":
+            _validate_source_advance_public(node_record, manifest_path, stage_manifest)
+        return {name: hash_file(path) for name, path in stage["output_paths"].items()} | {"stage-manifest.json": hash_file(stage_manifest)}
+    stage_manifest = manifest_path.parent / "workflow-stages" / stage_id / "stage-manifest.json"
+    stage_type = STAGE_TYPES.get(family)
+    if stage_type:
+        allow_controlled = bool(request.get("allow_controlled_test", False))
+        typed = validate_workflow_stage(stage_manifest, expected_stage_type=stage_type, allow_controlled_test=allow_controlled)
+        if family == "task_import":
+            from workflow_task import load_translation_stage
+            load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "requirements_import":
+            from requirements_draft import load_requirements_stage
+            load_requirements_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "articles":
+            from draft_articles import load_articles_stage
+            load_articles_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "semantic_import":
+            from semantic_review import load_semantic_stage
+            load_semantic_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "sampling":
+            from sampling import load_sampling_stage
+            load_sampling_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "reference":
+            from reference_check import load_reference_stage
+            load_reference_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family == "audit_bundle":
+            from audit_bundle import load_bundle_stage
+            load_bundle_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        elif family.startswith("goldset_"):
+            from goldset import load_goldset_stage
+            load_goldset_stage(stage_manifest, allow_controlled_test=allow_controlled)
+        if family in {"task_export", "requirements_export", "semantic_export", "historical",
+                      "goldset_export", "goldset_freeze", "goldset_evaluate"}:
+            _replay_fixed_request(kind, node_record)
+        return {name: hash_file(path) for name, path in typed["output_paths"].items()} | {"stage-manifest.json": hash_file(stage_manifest)}
+    return {}
+
+
+def _replay_fixed_request(kind: str, node_record: dict[str, Any]) -> None:
+    """Rebuild an existing stage through its fixed public CLI to recheck live inputs."""
+    adapter = ADAPTERS[kind]
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    script = Path(__file__).resolve().parent / adapter[0]
+    argv = [sys.executable, "-X", "utf8", str(script)]
+    request = load_json(request_path)
+    if kind == "activity_record":
+        argv.extend(["record", "--manifest", request["manifest_path"], "--event", request["event_path"]])
+    else:
+        if adapter[1]:
+            argv.append(adapter[1])
+        argv.extend(["--request", str(request_path)])
+    process = subprocess.run(argv, cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", check=False)
+    try:
+        response = json.loads(process.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("typed_replay_invalid") from error
+    accepted = {"complete"}
+    if kind == "activity_record":
+        accepted = {"recorded", "duplicate"}
+    elif kind == "activity_report":
+        accepted = {"reported"}
+    if process.returncode != 0 or response.get("status") not in accepted:
+        raise WorkflowFailure("typed_replay_stale", response.get("code", "typed replay failed"))
+
+
+def _validate_source_advance_public(node_record: dict[str, Any], manifest_path: Path, stage_manifest: Path) -> None:
+    """Use the source-advance public validator to recompute committed scope."""
+    request_dir = Path(node_record["request_path"]).parent
+    validation_request = request_dir / "source-advance-validation.json"
+    payload = {"schema_version": "1.0", "manifest_path": str(manifest_path),
+               "stage_manifest_path": str(stage_manifest)}
+    if not validation_request.exists():
+        _atomic_write(validation_request, canonical_json(payload))
+    elif load_json(validation_request) != payload:
+        raise WorkflowFailure("source_validation_request_changed")
+    script = Path(__file__).resolve().parent / "source_advance.py"
+    result = subprocess.run([sys.executable, "-X", "utf8", str(script), "validate", "--request", str(validation_request)],
+                           cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False)
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("source_advance_validation_invalid") from error
+    if result.returncode != 0 or response.get("status") != "complete":
+        raise WorkflowFailure("source_advance_typed_validation_failed")
+
+
+def _verify_completed(node: dict[str, Any], record: dict[str, Any], manifest_path: Path) -> None:
+    request_file = record.get("request_path")
+    if not isinstance(request_file, str):
+        raise WorkflowFailure("completed_request_missing")
+    request_path = resolve_local_path(request_file, require_exists=True)
+    request = load_json(request_path)
+    if _sha(canonical_json(request)) != record.get("request_sha256"):
+        raise WorkflowFailure("completed_request_changed")
+    actual = _node_output_hashes({**node, "request": request}, record, manifest_path)
+    expected = record.get("output_sha256", {})
+    if not actual or actual != expected:
+        raise WorkflowFailure("completed_output_changed")
+
+
+def _overall(record: dict[str, Any]) -> str:
+    states = {item["status"] for item in record["nodes"]}
+    if "failed" in states:
+        return "failed"
+    if "stale" in states:
+        return "stale"
+    if "blocked" in states:
+        return "blocked"
+    if "waiting_human" in states:
+        return "waiting_human"
+    if "waiting_model" in states:
+        return "waiting_model"
+    if states == {"complete"}:
+        return "complete"
+    return "pending"
+
+
+def _response(status: str, code: str, request: dict[str, Any], record: dict[str, Any] | None = None,
+              run_dir: Path | None = None, *, message: str = "") -> int:
+    result: dict[str, Any] = {"status": status, "code": code,
+        "output_files": [str(run_dir / "run-manifest.json")] if run_dir else [],
+        "next_steps": [] if status == "complete" else ([message] if message else ["Inspect node states and resolve the reported wait, failure, or block."])}
+    if record is not None:
+        result["nodes"] = [{"node_id": item["node_id"], "command_kind": item["command_kind"],
+                            "status": item["status"], "attempt": item["attempt"], "code": item["code"]}
+                           for item in record["nodes"]]
+        result["run_manifest_path"] = str(run_dir / "run-manifest.json") if run_dir else ""
+        if status in {"waiting_model", "waiting_human", "blocked", "failed", "stale"}:
+            result["next_steps"] = [message] if message else ["Resolve the first non-complete node and resume this run."]
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return EXIT.get(status, 3)
+
+
+def _acquire(run_dir: Path) -> Path:
+    lock = run_dir / ".run.lock"
+    if is_link_or_reparse(lock):
+        raise WorkflowFailure("unsafe_run_lock")
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise WorkflowFailure("run_lock_held") from error
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(canonical_json({"pid": os.getpid(), "run_id": run_dir.name}))
+        stream.flush()
+        os.fsync(stream.fileno())
+    return lock
+
+
+def _dependency_ready(node: dict[str, Any], node_records: dict[str, dict[str, Any]], request_nodes: dict[str, dict[str, Any]]) -> bool:
+    if all(node_records[item]["status"] == "complete" for item in node["depends_on"]):
+        return True
+    import_kinds = {"translation_import", "requirements_import", "semantic_import"}
+    if node["command_kind"] not in import_kinds:
+        return False
+    if not node["depends_on"] or not all(node_records[item]["status"] == "waiting_model" for item in node["depends_on"]):
+        return False
+    result_path = node["request"].get("result_path")
+    return isinstance(result_path, str) and Path(result_path).is_file()
+
+
+def _bound_output_map(node_record: dict[str, Any]) -> dict[str, str]:
+    return dict(node_record.get("output_paths", {}))
+
+
+def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: dict[str, Any],
+                  all_nodes: dict[str, dict[str, Any]], all_records: dict[str, dict[str, Any]],
+                  manifest_path: Path, run_dir: Path, record: dict[str, Any], record_path: Path) -> str:
+    kind = node["command_kind"]
+    if kind in UNAVAILABLE:
+        node_record.update(status="blocked", exit_code=2, code="adapter_unavailable")
+        _save_run(record_path, record)
+        return "blocked"
+    adapter = ADAPTERS[kind]
+    attempt = int(node_record["attempt"]) + 1
+    bound = _bind_request(node, {key: _bound_output_map(value) for key, value in all_records.items()},
+                          all_nodes, manifest_path, attempt=attempt)
+    _schema(bound, adapter[2])
+    node_dir = run_dir / "nodes" / node["node_id"] / f"attempt-{attempt:04d}"
+    node_dir.mkdir(parents=True, exist_ok=False)
+    request_path = node_dir / "request.json"
+    _atomic_write(request_path, canonical_json(bound))
+    node_record.update(status="running", attempt=attempt, request_sha256=_sha(canonical_json(bound)),
+                       request_path=str(request_path), output_paths={}, output_sha256={}, exit_code=None, code="running")
+    _save_run(record_path, record)
+    script = Path(__file__).resolve().parent / adapter[0]
+    argv = [sys.executable, "-X", "utf8", str(script)]
+    if kind == "activity_record":
+        request = load_json(request_path)
+        argv.extend(["record", "--manifest", request["manifest_path"], "--event", request["event_path"]])
+    else:
+        if adapter[1]:
+            argv.append(adapter[1])
+        argv.extend(["--request", str(request_path)])
+    if not script.is_file():
+        node_record.update(status="blocked", exit_code=2, code="adapter_unavailable")
+        _save_run(record_path, record)
+        return "blocked"
+    process = subprocess.run(argv, cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace", check=False)
+    try:
+        child = json.loads(process.stdout)
+    except json.JSONDecodeError:
+        child = {}
+    status = child.get("status")
+    code = child.get("code", "command_output_invalid")
+    if process.returncode == 0 and status in {"complete", "ready", "recorded", "duplicate", "reported"}:
+        try:
+            if adapter[3] in {"quality_status", "quality_record", "activity_record"}:
+                _atomic_write(node_dir / "response.json", canonical_json(child))
+            hashes = _node_output_hashes({**node, "request": bound}, node_record, manifest_path)
+            paths = _output_paths({**node, "request": bound}, manifest_path)
+            if adapter[3] == "registration":
+                actual_paths = {name: path for name, path in paths.items() if path.is_file()}
+            else:
+                actual_paths = {}
+                if adapter[3] == "quality_status":
+                    actual_paths = {"response.json": node_dir / "response.json"}
+                elif adapter[3] == "quality_record":
+                    actual_paths = {name: path for name, path in paths.items() if path.is_file()}
+                elif adapter[3] == "activity_record":
+                    actual_paths = {"response.json": node_dir / "response.json"}
+                elif adapter[3] == "activity_report":
+                    actual_paths = {name: path for name, path in paths.items() if path.is_file()}
+                stage_manifest = next((path for name, path in paths.items() if name == "stage-manifest.json"), None)
+                if stage_manifest and stage_manifest.is_file():
+                    if adapter[3] in SOURCE_STAGE_TYPES:
+                        from source_contract import validate_stage
+                        typed = validate_stage(stage_manifest, expected_stage_type=SOURCE_STAGE_TYPES[adapter[3]])
+                        if adapter[3] == "source_review":
+                            from source_review import load_review_stage
+                            load_review_stage(stage_manifest)
+                    else:
+                        stage_type = STAGE_TYPES.get(adapter[3])
+                        if stage_type:
+                            typed = validate_workflow_stage(stage_manifest, expected_stage_type=stage_type,
+                                allow_controlled_test=bool(bound.get("allow_controlled_test", False)))
+                        else:
+                            typed = None
+                    if typed:
+                        actual_paths = {name: path for name, path in typed.get("output_paths", {}).items()}
+                        actual_paths["stage-manifest.json"] = stage_manifest
+            if not hashes or not actual_paths:
+                raise WorkflowFailure("typed_output_missing")
+            state = "complete"
+            if adapter[3] == "task_export":
+                task_status_path = actual_paths.get("task-status.json")
+                if task_status_path and load_json(task_status_path).get("status") == "waiting_model":
+                    state = "waiting_model"
+            node_record.update(status=state, output_paths={key: str(value) for key, value in actual_paths.items()},
+                               output_sha256={key: hash_file(value) for key, value in actual_paths.items()},
+                               exit_code=process.returncode, code=code)
+        except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
+            state = "stale" if getattr(error, "code", "") in {"source_hash_mismatch", "policy_hash_mismatch", "completed_output_changed"} else "failed"
+            node_record.update(status=state, exit_code=process.returncode, code=getattr(error, "code", "typed_validation_failed"))
+    elif process.returncode == 2:
+        state = "waiting_model" if code in {"waiting_model", "trace_record_missing"} else "waiting_human" if code == "waiting_human" else "blocked"
+        node_record.update(status=state, exit_code=2, code=code)
+    elif process.returncode == 4:
+        state = "stale"
+        node_record.update(status=state, exit_code=4, code=code)
+    else:
+        state = "failed"
+        node_record.update(status=state, exit_code=process.returncode, code=code)
+    _save_run(record_path, record)
+    return state
+
+
+def _drive(request_path: Path, command: str, through: str | None) -> int:
+    request = load_workflow_request(request_path, "workflow_request")
+    root, _, _ = _job_scope(request)
+    order = _dag(request)
+    root_manifest = resolve_local_path(request["manifest_path"], require_exists=True) if request.get("manifest_path") else None
+    manifest_path, _ = _validate_plan_inputs(request, order, root, root_manifest)
+    run_dir = _run_dir(root, request["run_id"])
+    plan, record = _load_run(run_dir, request)
+    record_path = run_dir / "run-manifest.json"
+    if through and through not in {node["node_id"] for node in order}:
+        raise WorkflowFailure("unknown_checkpoint_node")
+    lock = _acquire(run_dir)
+    try:
+        request_nodes = {node["node_id"]: node for node in order}
+        node_records = {item["node_id"]: item for item in record["nodes"]}
+        for node in order:
+            item = node_records[node["node_id"]]
+            if item["status"] in {"complete", "waiting_model"}:
+                try:
+                    _verify_completed(node, item, manifest_path)
+                except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
+                    item.update(status="stale", code=getattr(error, "code", "completed_output_changed"))
+                    _save_run(record_path, record)
+            if item["status"] == "running":
+                # A prior process stopped after claiming this attempt. Preserve its files and use a fresh identity.
+                item.update(status="pending", code="interrupted_attempt_retained")
+                _save_run(record_path, record)
+        reached = False
+        for node in order:
+            item = node_records[node["node_id"]]
+            if item["status"] == "complete" or item["status"] in {"blocked", "failed", "stale"}:
+                if node["node_id"] == through:
+                    reached = True
+                    break
+                continue
+            if item["status"] == "waiting_model":
+                # Preserve the exported task and its attempt identity while an
+                # external producer works. A dependent import owns resumption.
+                continue
+            if not _dependency_ready(node, node_records, request_nodes):
+                if item["status"] == "pending" and any(node_records[dep]["status"] in {"failed", "blocked", "stale"} for dep in node["depends_on"]):
+                    item.update(status="blocked", code="dependency_not_complete")
+                    _save_run(record_path, record)
+                continue
+            state = _execute_node(node, item, request, request_nodes, node_records, manifest_path,
+                                  run_dir, record, record_path)
+            if node["node_id"] == through:
+                reached = True
+                break
+            if state in {"failed", "blocked", "stale"}:
+                # Independent branches may still make progress; dependents will be blocked by their typed edges.
+                continue
+        for node in order:
+            item = node_records[node["node_id"]]
+            if item["status"] != "waiting_model":
+                continue
+            consumers = [candidate for candidate in order if node["node_id"] in candidate["depends_on"]
+                         and candidate["command_kind"] in {"translation_import", "requirements_import", "semantic_import"}]
+            if consumers and all(node_records[consumer["node_id"]]["status"] == "complete" for consumer in consumers):
+                item.update(status="complete", code="model_result_imported")
+        record["status"] = "pending" if through and reached else _overall(record)
+        _save_run(record_path, record)
+        status = record["status"]
+        code = "checkpoint_reached" if through and reached and status != "complete" else status
+        message = "Checkpoint saved; resume this run to continue pending nodes." if code == "checkpoint_reached" else ""
+        return _response(status, code, request, record, run_dir, message=message)
+    finally:
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _status(request_path: Path) -> int:
+    request = load_workflow_request(request_path, "workflow_request")
+    root, _, _ = _job_scope(request)
+    run_dir = _run_dir(root, request["run_id"])
+    _, record = _load_run(run_dir, request)
+    order = _dag(request)
+    root_manifest = resolve_local_path(request["manifest_path"], require_exists=True) if request.get("manifest_path") else None
+    manifest_path, _ = _validate_plan_inputs(request, order, root, root_manifest)
+    nodes = {node["node_id"]: node for node in order}
+    for item in record["nodes"]:
+        if item["status"] in {"complete", "waiting_model"}:
+            try:
+                _verify_completed(nodes[item["node_id"]], item, manifest_path)
+            except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError):
+                item["status"] = "stale"
+                item["code"] = "completed_output_changed"
+    record["status"] = _overall(record)
+    return _response(record["status"], "status", request, record, run_dir)
+
+
+def _error_response(error: Exception) -> int:
+    code = getattr(error, "code", "workflow_error")
+    status = "blocked" if code in {"adapter_unavailable", "job_root_not_allowed", "unsafe_job_root", "source_scope_overlap", "run_lock_held", "registration_required"} else "stale" if code in {"run_request_mismatch", "run_manifest_corrupt"} else "rejected"
+    result = {"status": status, "code": code, "output_files": [], "next_steps": [str(error) or "Review the workflow request and local policy."]}
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return EXIT[status]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("plan", "run", "resume", "status"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--request", required=True, type=Path)
+        if name in {"run", "resume"}:
+            sub.add_argument("--through", help="save a resumable checkpoint after this node")
+    args = parser.parse_args(argv)
+    try:
+        request_path = resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd() / args.request), require_exists=True)
+        if args.command == "plan":
+            return _plan(request_path)
+        if args.command in {"run", "resume"}:
+            return _drive(request_path, args.command, args.through)
+        return _status(request_path)
+    except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
+        return _error_response(error)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,18 @@
+# Local workflow CLI
+
+`scripts/workflow.py` accepts a strict `schemas/workflow_request.schema.json` document through four public commands:
+
+```text
+python -X utf8 scripts/workflow.py plan --request <request.json>
+python -X utf8 scripts/workflow.py run --request <request.json> [--through <node_id>]
+python -X utf8 scripts/workflow.py resume --request <request.json> [--through <node_id>]
+python -X utf8 scripts/workflow.py status --request <request.json>
+```
+
+The request names a policy-authorized `job_root`, a policy file, a safe `run_id`, `cache_mode: off`, and a DAG of nodes. Every node uses one fixed `command_kind` and a known request shape; the workflow constructs a Python argv for its in-repository CLI and never accepts a shell command. A first `register_pdf` node may bootstrap a job from a read-only PDF that is outside configured job, production, and review-vault roots. Otherwise, provide the existing registered manifest path.
+
+Each run stores its plan, request copies, node attempts, typed output references, and run manifest under `<job_root>/workflow-runs/<run_id>/`. A held exclusive lock rejects another writer. Completed nodes are revalidated against their request and typed outputs before reuse. A changed source, output, or dependency marks the node stale. Interrupted attempt directories remain intact; a retry receives a new attempt and stage identity.
+
+An external-model export enters `waiting_model` and is retained while its import waits for the named result file. `resume` does not rerun the export. When the import validates and commits the result, the export node is marked consumed and the workflow can complete. `waiting_human`, `blocked`, `failed`, and `stale` remain visible in the JSON response and run manifest.
+
+The fixed adapters currently cover PDF registration, source text/OCR/review/advance, translation and requirements tasks, articles, semantic tasks, sampling, reference checks, audit bundles, historical import, activity reports, quality record/status, and goldset export/freeze/evaluate. Other command kinds declared in the request schema are recognized as unavailable and stop as `blocked`; they are extension points, not shell passthroughs.
