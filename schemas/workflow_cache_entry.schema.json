@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ESA immutable workflow cache entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "cache_key", "key_material", "job_id", "input_identity", "source_sha256", "command_kind", "original_run_id", "original_node_id", "original_request_path", "original_request_sha256", "original_elapsed_ms", "output_paths", "output_sha256", "manifest_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "cache_key": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "key_material": {"type": "object"},
+    "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "command_kind": {"enum": ["source_text", "source_ocr", "articles_build"]},
+    "original_run_id": {"type": "string", "minLength": 1},
+    "original_node_id": {"type": "string", "minLength": 1},
+    "original_request_path": {"type": "string", "minLength": 1},
+    "original_request_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "original_elapsed_ms": {"type": "integer", "minimum": 0},
+    "output_paths": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
+    "output_sha256": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+    "manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}
