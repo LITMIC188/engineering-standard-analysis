@@ -279,6 +279,8 @@ def _advance(request_path: Path) -> int:
     target = resolve_stage_directory(job, request["stage_id"])
     candidate_path = resolve_local_path(request["candidate_stage_manifest_path"], require_exists=True)
     review_path = resolve_local_path(request["review_stage_manifest_path"], require_exists=True)
+    from quality_control import assert_accepted_source_candidate
+    assert_accepted_source_candidate(manifest_path, candidate_path)
     normalized = {**request, "manifest_path": str(manifest_path), "candidate_stage_manifest_path": str(candidate_path),
                   "review_stage_manifest_path": str(review_path)}
     request_hash = request_sha256(normalized)
@@ -369,6 +371,13 @@ def _validate(request_path: Path) -> int:
     registration = validate_job_manifest(manifest_path)
     job = registration["manifest"]
     stage_path = resolve_local_path(request["stage_manifest_path"], require_exists=True)
+    validated = validate_stage(stage_path, expected_stage_type="source_advance")
+    candidate_path = next((item.get("path") for item in validated["manifest"].get("inputs", [])
+                            if isinstance(item, dict) and item.get("role") == "candidate_stage_manifest"), None)
+    if not isinstance(candidate_path, str):
+        raise ContractError("advance_inputs_missing", "Advance stage does not bind its source candidate.")
+    from quality_control import assert_accepted_source_candidate
+    assert_accepted_source_candidate(manifest_path, resolve_local_path(candidate_path, require_exists=True))
     snapshot, draft = _recompute_committed(manifest_path, stage_path, job)
     status = "complete" if snapshot["machine_validation"] in {"pass", "partial"} else "blocked"
     return _response(status, "validated" if status == "complete" else "machine_validation_" + snapshot["machine_validation"],
@@ -390,7 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     except ContractError as error:
         if error.code in {"input_changed", "stage_conflict", "source_hash_mismatch", "policy_hash_mismatch", "snapshot_recomputation_mismatch"}:
             return _response("conflict", error.code, message=str(error))
-        if error.code in {"candidate_pages_incomplete", "candidate_source_mismatch", "candidate_identity_mismatch", "review_identity_mismatch", "review_request_hash_mismatch", "controlled_test_forbidden", "risk_map_invalid"}:
+        if error.code in {"candidate_pages_incomplete", "candidate_source_mismatch", "candidate_identity_mismatch", "review_identity_mismatch", "review_request_hash_mismatch", "controlled_test_forbidden", "risk_map_invalid", "accepted_revision_mismatch"}:
             return _response("blocked", error.code, message=str(error))
         return _response("rejected", error.code, message=str(error))
     except (OSError, ValueError, KeyError, TypeError):

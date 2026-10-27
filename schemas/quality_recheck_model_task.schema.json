@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "task_kind",
+    "prompt_version",
+    "expected_producer",
+    "execution_kind",
+    "input_kind",
+    "test_only",
+    "allow_controlled_test",
+    "context",
+    "input_sha256",
+    "request_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_kind": {
+      "const": "semantic_review"
+    },
+    "prompt_version": {
+      "const": "quality-recheck-1.0"
+    },
+    "expected_producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "effort",
+        "role"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effort": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "execution_kind": {
+      "enum": [
+        "actual_local",
+        "controlled_test"
+      ]
+    },
+    "input_kind": {
+      "enum": [
+        "synthetic",
+        "user_provided"
+      ]
+    },
+    "test_only": {
+      "type": "boolean"
+    },
+    "allow_controlled_test": {
+      "type": "boolean"
+    },
+    "context": {
+      "$ref": "#/$defs/context"
+    },
+    "input_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "request_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "$defs": {
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "job_id",
+        "input_identity",
+        "standard_id",
+        "edition",
+        "source_sha256",
+        "input_kind",
+        "source_execution_kind",
+        "test_only",
+        "stage_kind",
+        "pause_event_refs",
+        "population_sha256",
+        "revision_content_sha256",
+        "rules_sha256",
+        "items",
+        "check_categories"
+      ],
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "standard_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "edition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "input_kind": {
+          "enum": [
+            "synthetic",
+            "user_provided"
+          ]
+        },
+        "source_execution_kind": {
+          "enum": [
+            "actual_local",
+            "controlled_test"
+          ]
+        },
+        "test_only": {
+          "type": "boolean"
+        },
+        "stage_kind": {
+          "enum": [
+            "source",
+            "translation"
+          ]
+        },
+        "pause_event_refs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "event_id",
+              "event_sha256"
+            ],
+            "properties": {
+              "event_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "event_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        },
+        "population_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "revision_content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "rules_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "item_id",
+              "source_text",
+              "revision_text",
+              "source_text_sha256",
+              "revision_text_sha256",
+              "source_locator"
+            ],
+            "properties": {
+              "item_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "source_text": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision_text": {
+                "type": "string"
+              },
+              "source_text_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "revision_text_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "source_locator": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "pdf_path",
+                  "pdf_sha256",
+                  "pdf_page"
+                ],
+                "properties": {
+                  "pdf_path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "pdf_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "pdf_page": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "block_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "image_path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "image_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "check_categories": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "condition",
+              "exception",
+              "negation",
+              "number",
+              "obligation",
+              "reference",
+              "source",
+              "unit"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -8,11 +8,11 @@ class QualityControlCliTests(unittest.TestCase):
   env=os.environ.copy(); env["PYTHONPATH"]=str(ROOT/"scripts")+os.pathsep+env.get("PYTHONPATH","")
   r=subprocess.run([sys.executable,"-X","utf8",str(cli),*args],cwd=ROOT,env=env,capture_output=True,text=True)
   self.assertEqual(r.returncode,expected,r.stdout+r.stderr); return json.loads(r.stdout)
- def event_fixture(self,root,*,stage_kind="source",defect="number"):
+ def event_fixture(self,root,*,stage_kind="source",defect="number",population_count=3):
   from tests.test_sampling_cli import SamplingCliTests
   helper=SamplingCliTests()
   if stage_kind=="source":
-   manifest,candidate,review=helper.prepare_reviewed_source(root,3)
+   manifest,candidate,review=helper.prepare_reviewed_source(root,population_count)
    _,target=helper.invoke(root,manifest,candidate,review,"sample-control",stage_kind="source")
    target_manifest=candidate
   else:

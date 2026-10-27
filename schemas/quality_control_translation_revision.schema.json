@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "stage_kind", "input_kind", "execution_kind", "evidence_kind", "test_only", "actor", "occurred_at", "evidence", "blocks"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string"}, "input_identity": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "standard_id": {"type": "string"}, "edition": {"type": "string"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "stage_kind": {"const": "translation"}, "input_kind": {"enum": ["synthetic", "user_provided"]}, "execution_kind": {"enum": ["actual_local", "controlled_test"]}, "evidence_kind": {"enum": ["actual", "test_only"]}, "test_only": {"type": "boolean"},
+    "actor": {"type": "string", "minLength": 1}, "occurred_at": {"type": "string", "format": "date-time"}, "evidence": {"type": "object", "additionalProperties": false, "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+    "blocks": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "source_block_sha256", "translation", "translation_sha256"], "properties": {"block_id": {"type": "string", "minLength": 1}, "source_block_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "translation": {"type": "string", "minLength": 1}, "translation_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}}}
+  }
+}

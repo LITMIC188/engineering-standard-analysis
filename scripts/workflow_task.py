@@ -278,6 +278,10 @@ def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: 
         "test_only": bool(task["test_only"] or source_result["producer"]["execution_kind"] == "controlled_test"), "human_reviewed": False}
     if translation_doc != expected_translation or report != expected_report:
         raise WorkflowError("translation_recomputation_mismatch", "Saved translation or import report does not match its validated result and source block.")
+    if quality_purpose == "ordinary_consume":
+        from quality_control import assert_accepted_translation
+        assert_accepted_translation(Path(task["manifest_path"]), block_id=block["block_id"],
+                                    translation=translation_doc["translation"])
     return {"task": task, "result": source_result, "translation": translation_doc, "report": report,
             "test_only": expected_report["test_only"], "input_kind": task["input_kind"], "execution_kind": task["execution_kind"]}
 
