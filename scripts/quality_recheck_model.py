@@ -138,16 +138,26 @@ def build_model_task(
     execution_kind = context["source_execution_kind"]
     input_kind = context["input_kind"]
     test_only = context["test_only"]
-    if execution_kind == "controlled_test":
-        if input_kind != "synthetic" or not test_only or not allow_controlled_test:
+    if input_kind == "synthetic":
+        if not test_only:
+            raise WorkflowError(
+                "invalid_model_context",
+                "Synthetic model-task inputs must retain test_only lineage.",
+            )
+        if not allow_controlled_test:
             raise WorkflowError(
                 "controlled_test_forbidden",
-                "Controlled model tasks require authorized synthetic test-only inputs.",
+                "Synthetic model-task inputs require explicit controlled-test authorization.",
             )
-    elif input_kind != "user_provided" or test_only:
+    elif test_only:
         raise WorkflowError(
             "invalid_model_context",
-            "Actual-local task context must retain user-provided, non-test lineage.",
+            "User-provided model-task inputs cannot be marked test_only.",
+        )
+    if execution_kind == "controlled_test" and input_kind != "synthetic":
+        raise WorkflowError(
+            "controlled_test_forbidden",
+            "Controlled execution requires synthetic test-only input lineage.",
         )
 
     task: dict[str, Any] = {
