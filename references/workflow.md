@@ -15,4 +15,6 @@ Each run stores its plan, request copies, node attempts, typed output references
 
 An external-model export enters `waiting_model` and is retained while its import waits for the named result file. `resume` does not rerun the export. When the import validates and commits the result, the export node is marked consumed and the workflow can complete. `waiting_human`, `blocked`, `failed`, and `stale` remain visible in the JSON response and run manifest.
 
+See [workflow machine cache](workflow-cache.md) for `cache_mode`, the supported typed cache adapters, validation and inspection behavior, and stages that remain uncached.
+
 The fixed adapters currently cover PDF registration, source text/OCR/review/advance, translation and requirements tasks, articles, semantic tasks, sampling, reference checks, audit bundles, historical import, activity reports, quality record/status, and goldset export/freeze/evaluate. Other command kinds declared in the request schema are recognized as unavailable and stop as `blocked`; they are extension points, not shell passthroughs.

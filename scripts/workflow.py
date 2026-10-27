@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 from job_contract import (
@@ -351,11 +352,13 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 def _new_run_record(request: dict[str, Any], plan_hash: str, request_hash: str) -> dict[str, Any]:
     record = {"schema_version": "1.0", "run_id": request["run_id"], "plan_sha256": plan_hash,
-        "request_sha256": request_hash, "cache_mode": "off", "status": "pending", "nodes": [
+        "request_sha256": request_hash, "cache_mode": request["cache_mode"], "status": "pending", "nodes": [
             {"node_id": node["node_id"], "command_kind": node["command_kind"], "status": "pending", "attempt": 0,
              "request_sha256": _sha(canonical_json(node["request"])), "request_path": None,
              "output_paths": {}, "output_sha256": {},
-             "exit_code": None, "code": None}
+             "exit_code": None, "code": None, "cache_status": "not_cacheable", "cache_key": None,
+             "cache_request_path": None, "reused_from": None, "original_elapsed_ms": None,
+             "lookup_elapsed_ms": 0, "adapter_elapsed_ms": 0}
             for node in request["nodes"]]}
     record["manifest_sha256"] = _self_hash(record)
     return record
@@ -387,8 +390,6 @@ def _plan(request_path: Path) -> int:
     request = load_workflow_request(request_path, "workflow_request")
     root, _, policy_info = _job_scope(request)
     _safe_component(request["run_id"], "run_id")
-    if request.get("cache_mode") != "off":
-        raise WorkflowFailure("cache_mode_unavailable")
     order = _dag(request)
     root_manifest = resolve_local_path(request["manifest_path"], require_exists=True) if request.get("manifest_path") else None
     manifest_path, order = _validate_plan_inputs(request, order, root, root_manifest)
@@ -559,6 +560,22 @@ def _verify_completed(node: dict[str, Any], record: dict[str, Any], manifest_pat
     request = load_json(request_path)
     if _sha(canonical_json(request)) != record.get("request_sha256"):
         raise WorkflowFailure("completed_request_changed")
+    if node["command_kind"] in SOURCE_STAGE_TYPES and isinstance(record.get("output_paths"), dict):
+        stage_manifest = manifest_path.parent / "source-stages" / request["stage_id"] / "stage-manifest.json"
+        from source_contract import validate_stage
+        typed = validate_stage(stage_manifest, expected_stage_type=SOURCE_STAGE_TYPES[node["command_kind"]])
+        expected_paths = {name: str(path.resolve()) for name, path in typed["output_paths"].items()}
+        expected_paths["stage-manifest.json"] = str(stage_manifest.resolve())
+        if record["output_paths"] != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] in STAGE_TYPES and isinstance(record.get("output_paths"), dict):
+        stage_manifest = manifest_path.parent / "workflow-stages" / request["stage_id"] / "stage-manifest.json"
+        typed = validate_workflow_stage(stage_manifest, expected_stage_type=STAGE_TYPES[node["command_kind"]],
+            allow_controlled_test=bool(request.get("allow_controlled_test", False)))
+        expected_paths = {name: str(path.resolve()) for name, path in typed["output_paths"].items()}
+        expected_paths["stage-manifest.json"] = str(stage_manifest.resolve())
+        if record["output_paths"] != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
     actual = _node_output_hashes({**node, "request": request}, record, manifest_path)
     expected = record.get("output_sha256", {})
     if not actual or actual != expected:
@@ -589,7 +606,11 @@ def _response(status: str, code: str, request: dict[str, Any], record: dict[str,
         "next_steps": [] if status == "complete" else ([message] if message else ["Inspect node states and resolve the reported wait, failure, or block."])}
     if record is not None:
         result["nodes"] = [{"node_id": item["node_id"], "command_kind": item["command_kind"],
-                            "status": item["status"], "attempt": item["attempt"], "code": item["code"]}
+                            "status": item["status"], "attempt": item["attempt"], "code": item["code"],
+                            "cache_status": item.get("cache_status", "not_cacheable"), "cache_key": item.get("cache_key"),
+                            "reused_from": item.get("reused_from"), "original_elapsed_ms": item.get("original_elapsed_ms"),
+                            "lookup_elapsed_ms": item.get("lookup_elapsed_ms", 0), "adapter_elapsed_ms": item.get("adapter_elapsed_ms", 0),
+                            "output_paths": item.get("output_paths", {})}
                            for item in record["nodes"]]
         result["run_manifest_path"] = str(run_dir / "run-manifest.json") if run_dir else ""
         if status in {"waiting_model", "waiting_human", "blocked", "failed", "stale"}:
@@ -648,6 +669,73 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
     _atomic_write(request_path, canonical_json(bound))
     node_record.update(status="running", attempt=attempt, request_sha256=_sha(canonical_json(bound)),
                        request_path=str(request_path), output_paths={}, output_sha256={}, exit_code=None, code="running")
+    cache_status = "not_cacheable"
+    cache_key: str | None = None
+    key_material: dict[str, Any] | None = None
+    lookup_elapsed = 0
+    if request.get("cache_mode") == "read_write":
+        lookup_started = time.monotonic()
+        try:
+            import workflow_cache
+            signed = workflow_cache.signature(command_kind=kind, request=bound, manifest_path=manifest_path)
+            if signed is not None:
+                cache_key, key_material = signed
+                from quality_control import assert_quality_consumable
+                assert_quality_consumable(manifest_path, stage_kind="source")
+                cache_status, entry = workflow_cache.lookup(manifest_path.parent.parent, cache_key, key_material)
+                if cache_status == "hit" and entry is not None:
+                    original_request_path = resolve_local_path(entry["original_request_path"], require_exists=True)
+                    original_record = {
+                        "request_path": str(original_request_path),
+                        "request_sha256": entry["original_request_sha256"],
+                        "output_sha256": entry["output_sha256"],
+                        "output_paths": entry["output_paths"],
+                    }
+                    if not is_within(original_request_path, manifest_path.parent.parent):
+                        raise WorkflowFailure("cache_request_outside_job")
+                    _verify_completed({**node, "request": bound}, original_record, manifest_path)
+                    original_request = load_json(original_request_path)
+                    if _sha(canonical_json(original_request)) != entry["original_request_sha256"]:
+                        raise WorkflowFailure("cache_original_request_changed")
+                    original_signature = workflow_cache.signature(
+                        command_kind=kind, request=original_request, manifest_path=manifest_path)
+                    if (original_signature is None or original_signature[0] != cache_key
+                            or original_signature[1] != key_material):
+                        raise WorkflowFailure("cache_original_signature_mismatch")
+                    original_run_dir = original_request_path.parents[3]
+                    if (original_request.get("stage_id") is None or entry["command_kind"] != kind
+                            or original_run_dir.parent.name != "workflow-runs"
+                            or original_run_dir.name != entry["original_run_id"]
+                            or original_request_path.parents[1].name != entry["original_node_id"]):
+                        raise WorkflowFailure("cache_execution_identity_invalid")
+                    registration = validate_job_manifest(manifest_path)["manifest"]
+                    if any(entry[field] != registration[field] for field in ("job_id", "input_identity", "source_sha256")):
+                        raise WorkflowFailure("cache_job_identity_mismatch")
+                    node_record.update(
+                        status="complete", request_path=str(original_request_path),
+                        request_sha256=entry["original_request_sha256"], cache_request_path=str(request_path),
+                        cache_status="hit", cache_key=cache_key,
+                        reused_from={"run_id": entry["original_run_id"], "node_id": entry["original_node_id"],
+                                     "request_path": str(original_request_path)},
+                        original_elapsed_ms=entry["original_elapsed_ms"], lookup_elapsed_ms=workflow_cache.elapsed_ms(lookup_started),
+                        adapter_elapsed_ms=0, output_paths=entry["output_paths"], output_sha256=entry["output_sha256"],
+                        exit_code=0, code="cache_hit")
+                    _save_run(record_path, record)
+                    return "complete"
+        except (workflow_cache.CacheError, WorkflowFailure, WorkflowError, ContractError, OSError,
+                ValueError, KeyError, TypeError) as error:
+            error_code = getattr(error, "code", "")
+            if error_code in {"quality_paused", "control_chain_invalid", "control_lock_held"}:
+                node_record.update(status="blocked", cache_status="invalid", cache_key=cache_key,
+                    cache_request_path=str(request_path), lookup_elapsed_ms=workflow_cache.elapsed_ms(lookup_started),
+                    adapter_elapsed_ms=0, exit_code=2, code=error_code)
+                _save_run(record_path, record)
+                return "blocked"
+            cache_status = "invalid" if cache_key else "not_cacheable"
+        lookup_elapsed = workflow_cache.elapsed_ms(lookup_started)
+    node_record.update(cache_status=cache_status, cache_key=cache_key, cache_request_path=str(request_path),
+                       reused_from=None, original_elapsed_ms=None, lookup_elapsed_ms=lookup_elapsed,
+                       adapter_elapsed_ms=0)
     _save_run(record_path, record)
     script = Path(__file__).resolve().parent / adapter[0]
     argv = [sys.executable, "-X", "utf8", str(script)]
@@ -662,6 +750,7 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
         node_record.update(status="blocked", exit_code=2, code="adapter_unavailable")
         _save_run(record_path, record)
         return "blocked"
+    adapter_started = time.monotonic()
     process = subprocess.run(argv, cwd=Path(__file__).resolve().parents[1], capture_output=True,
                              text=True, encoding="utf-8", errors="replace", check=False)
     try:
@@ -728,6 +817,28 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
     else:
         state = "failed"
         node_record.update(status=state, exit_code=process.returncode, code=code)
+    adapter_elapsed = max(0, int((time.monotonic() - adapter_started) * 1000))
+    node_record["adapter_elapsed_ms"] = adapter_elapsed
+    if state == "complete" and cache_status == "miss" and cache_key and key_material is not None:
+        try:
+            import workflow_cache
+            registration = validate_job_manifest(manifest_path)["manifest"]
+            entry = {
+                "schema_version": "1.0", "cache_key": cache_key, "key_material": key_material,
+                "job_id": registration["job_id"], "input_identity": registration["input_identity"],
+                "source_sha256": registration["source_sha256"], "command_kind": kind,
+                "original_run_id": request["run_id"], "original_node_id": node["node_id"],
+                "original_request_path": str(request_path), "original_request_sha256": node_record["request_sha256"],
+                "original_elapsed_ms": adapter_elapsed,
+                "output_paths": node_record["output_paths"], "output_sha256": node_record["output_sha256"],
+            }
+            entry["manifest_sha256"] = _self_hash(entry)
+            _schema(entry, "workflow_cache_entry")
+            if not workflow_cache.store(manifest_path.parent.parent, entry):
+                node_record["cache_status"] = "miss"
+        except (WorkflowFailure, WorkflowError, ContractError, workflow_cache.CacheError,
+                OSError, ValueError, KeyError, TypeError):
+            node_record["cache_status"] = "invalid"
     _save_run(record_path, record)
     return state
 
