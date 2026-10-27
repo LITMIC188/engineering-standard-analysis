@@ -1,6 +1,6 @@
 # Workflow machine cache
 
-`workflow.py` accepts `cache_mode: "off" | "read_write"`. The default remains `off`; `read_write` only considers stages with a complete, known signature. Run state remains under `workflow-runs/<run_id>/`; immutable cache records are stored beneath the policy-authorized job root in `workflow-cache/`.
+`workflow.py` requires `cache_mode: "off" | "read_write"`. Use `off` to disable caching; `read_write` only considers stages with a complete, known signature. Run state remains under `workflow-runs/<run_id>/`; immutable cache records are stored beneath the policy-authorized job root in `workflow-cache/`.
 
 The current cache adapters are `source_text`, `source_ocr`, and `articles_build`. Source-text signatures bind the registered job and source artifacts, the actual `pypdf` version, normalized request parameters, runtime, relevant schemas, and the implementation files in its validator/execution closure. OCR signatures additionally bind the native PDF path, backend configuration and referenced files, renderer/Python/worker executables, model files, OCR parameters, and runtime versions. A controlled OCR backend is cacheable only with `input_kind: "synthetic"`; its signature retains `execution_kind: "controlled_test"` separately from the input kind. The controlled OCR path is covered by synthetic fixtures only. Actual RapidOCR caching is not validated here and remains unavailable unless the configured runtime can report its pinned RapidOCR version and ONNX Runtime version.
 
@@ -14,7 +14,7 @@ Records are immutable and written under an exclusive per-key lock with the manif
 python -X utf8 scripts/workflow_cache.py inspect --request <workflow-request.json>
 ```
 
-`inspect` requires a strict workflow request and checks matching cache records against the current job policy, quality gate, signatures, original request, typed stage validators, and recorded output bytes. It independently recomputes the original request signature and requires it to match the record key and the current request; self-reported key material is insufficient. It does not create a cache directory or repair invalid evidence.
+`inspect` requires a strict workflow request and checks matching cache records against the current job policy, quality gate, signatures, original request, typed stage validators, and recorded output bytes. It independently recomputes each original request signature against current dependencies and requires it to match the record key. A workflow hit additionally requires the requested signature to match; self-reported key material is insufficient. Inspection does not create a cache directory or repair invalid evidence.
 
 Cache keys are content-addressed to the verified request and dependency closure. A changed signature therefore cannot reuse an entry for the previous signature; this is key separation, not a global or in-place invalidation service. Existing historical records are retained.
 

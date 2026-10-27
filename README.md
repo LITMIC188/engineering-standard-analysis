@@ -31,6 +31,7 @@ Python 标准库支持文本/CSV/DOCX/XLSX和自有 JSON 格式发布文件。�
 - [分层抽样材料](references/sampling.md)：V2.5 #11 的完整总体、普通样本和全量必审项；生成材料不表示实际审阅。
 - [审核包暂存](references/audit-bundle.md)：V2.5 #14 的稳定包身份、来源定位、草稿与开放问题；暂停时只生成阻断诊断。
 - [流程计划与续跑](references/workflow.md)：V2.5 #17 的固定命令图、模型等待、工件重验及中断恢复。
+- [机器步骤缓存](references/workflow-cache.md)：V2.5 #18 的完整签名、原产物复用和只读检查；复用不计作新模型执行或人工减负证据。
 - [审核 Vault 发布](references/review-vault.md)：V2.5 #15 的隔离审核库 plan/apply/verify/rollback、事务所有权与 CLI 回读边界。
 - [引用材料缺件检查](references/reference-check.md)：V2.5 #21 的精确版次与文件匹配、缺件卡及历史清单对照；材料可用仍待核验。
 - [金标准标注与盲测](references/goldset.md)：V2.5 #23 的候选、冻结答案与逐类漏检评分；真实答案确认和模型执行另需实际证据。
