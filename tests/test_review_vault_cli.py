@@ -21,6 +21,7 @@ CLI = ROOT / "scripts" / "review_vault.py"
 
 
 class ReviewVaultCliTests(unittest.TestCase):
+    # Keep deep bundle fixtures under short, canonical system-temp paths on Windows.
     def invoke(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, "-X", "utf8", str(CLI), *args], cwd=ROOT,
                               capture_output=True, text=True, encoding="utf-8")
@@ -32,7 +33,7 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertIn(command, result.stdout)
 
     def test_plan_rejects_unknown_request_fields_with_workflow_status(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_request_", dir=ROOT / "tests") as temporary:
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
             request = Path(temporary) / "request.json"
             request.write_text(json.dumps({"schema_version": "1.0", "unexpected": True}), encoding="utf-8")
             result = self.invoke("plan", "--request", str(request))
@@ -147,8 +148,8 @@ class ReviewVaultCliTests(unittest.TestCase):
         stage_path.write_bytes(workflow_contract.canonical_json(stage))
 
     def test_plan_writes_diff_report_in_job_and_does_not_write_review_vault(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_plan_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             request = self.review_request(root, manifest, bundle_stage, policy_path, review_root)
             result = self.invoke("plan", "--request", str(request))
@@ -163,8 +164,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(list(review_root.iterdir()), [])
 
     def test_apply_creates_only_staged_files_and_commits_transaction_after_cli_readback(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_apply_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                           stage_id="review-apply", allow_write=True)
@@ -189,8 +190,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(list((manifest.parent / "review-vault-transactions").glob("*.jsonl")), [loaded["journal_path"]])
 
     def test_apply_rejects_different_request_for_existing_stage_before_vault_write(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_stage_reuse_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                           stage_id="review-same-id", allow_write=True)
@@ -209,8 +210,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(after, before)
 
     def test_apply_rejects_partial_existing_stage_before_vault_write(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_rvps_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                           stage_id="review-partial", allow_write=True)
@@ -222,8 +223,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(list(review_root.iterdir()), [])
 
     def test_transaction_loader_rejects_resigned_created_claim_for_preexisting_same_bytes(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_ownership_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             import audit_bundle
             bundle = audit_bundle.load_bundle_stage(bundle_stage, allow_controlled_test=True)
@@ -259,8 +260,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(preexisting.read_bytes(), source_path.read_bytes())
 
     def test_verify_reads_user_decision_material_without_taking_ownership(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_verify_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             apply_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                                 stage_id="review-apply", allow_write=True)
@@ -302,8 +303,8 @@ class ReviewVaultCliTests(unittest.TestCase):
                 (manifest.parent / "workflow-stages" / "review-apply" / "transaction-manifest.json").read_text(encoding="utf-8"))["files"]))
 
     def test_quality_pause_blocks_apply_and_verify_without_vault_mutation(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_rvpaused_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             from workflow_contract import WorkflowError
             request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
@@ -335,8 +336,8 @@ class ReviewVaultCliTests(unittest.TestCase):
             self.assertEqual(after, before)
 
     def test_verify_loader_rejects_extra_or_omitted_proofs_and_changed_package_bytes(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_rvproof_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             apply_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                                 stage_id="review-apply", allow_write=True)
@@ -382,8 +383,8 @@ class ReviewVaultCliTests(unittest.TestCase):
                 review_vault.load_review_vault_verify_stage(stage_path, allow_controlled_test=True)
 
     def test_rollback_preserves_external_edit_and_reports_conflict(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tmp_review_vault_rollback_", dir=ROOT / "tests") as temporary:
-            root = Path(temporary)
+        with tempfile.TemporaryDirectory(prefix="esa-rv-") as temporary:
+            root = Path(temporary).resolve()
             manifest, bundle_stage, policy_path, review_root = self.prepare_bundle(root)
             apply_request = self.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                                 stage_id="review-apply", allow_write=True)
