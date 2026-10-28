@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import types
 from unittest.mock import patch
 
 
@@ -57,12 +56,12 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review") -
     audit_helper = audit_module.AuditBundleCliTests()
     review_root = root / "review-vault"
     review_root.mkdir(exist_ok=True)
-    # The shared audit fixture creates a committed articles/requirements/
-    # sampling chain. Explicit applicability avoids the fixture's default
-    # unknown applicability; its engineering tier intentionally remains for
-    # professional authorization coverage in downstream acceptance tests.
-    sampling_module = importlib.import_module("tests.test_sampling_cli")
-    job_fixture = sampling_module.review_fixture.job_fixture.JobPreflightCliTests
+    # Inject the review root before registration, then build English source,
+    # complete controlled translations, and articles through public CLIs.
+    # Explicit applicability avoids the fixture's default unknown value; the
+    # engineering tier remains for downstream professional authorization.
+    job_module = importlib.import_module("tests.test_job_preflight_cli")
+    job_fixture = job_module.JobPreflightCliTests
     original_prepare = job_fixture.prepare
 
     def prepare_with_review_root(instance, fixture_root: Path, job_id: str = "JOB-001"):
@@ -74,34 +73,34 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review") -
         policy_path.write_text(json.dumps(policy_doc), encoding="utf-8")
         return source, jobs, request, pdf_bytes
 
-    pages: list[list[tuple[int, str]]] = [[]]
+    from tests.workflow_fixtures import import_controlled_translation, prepare_ready_source
 
-    class SyntheticCanvas:
-        def __init__(self, path: str, *, pagesize: tuple[int, int]):
-            self.path = Path(path)
-
-        def drawString(self, x: int, y: int, text: str) -> None:
-            pages[-1].append((y, text))
-
-        def showPage(self) -> None:
-            pages.append([])
-
-        def save(self) -> None:
-            from tests.workflow_fixtures import text_pdf_pages
-            content = [[text for _, text in sorted(page, reverse=True)] for page in pages]
-            while content and not content[-1]:
-                content.pop()
-            self.path.write_bytes(text_pdf_pages(content))
-
-    reportlab = types.ModuleType("reportlab")
-    pdfgen = types.ModuleType("reportlab.pdfgen")
-    pdfgen.canvas = types.SimpleNamespace(Canvas=SyntheticCanvas)
-    reportlab.pdfgen = pdfgen
-    with patch.dict("sys.modules", {"reportlab": reportlab, "reportlab.pdfgen": pdfgen}), \
-            patch.object(job_fixture, "prepare", prepare_with_review_root):
-        manifest, articles, requirements, sampling = audit_helper.prepare_bundle_inputs(
-            root, suffix=f"-{suffix}", applicability_value="applicable",
+    with patch.object(job_fixture, "prepare", prepare_with_review_root):
+        manifest, candidate_stage, advance_stage, candidate_doc = prepare_ready_source(
+            root, source_lang="en", source_pages=[["Pressure shall be 5 bar."]],
         )
+    translations = [import_controlled_translation(
+        root, manifest, candidate_stage, advance_stage, block, "压力必须为 5 bar。",
+        suffix=f"{suffix}-{index}",
+    ) for index, block in enumerate(candidate_doc["blocks"])]
+    articles_request = root / f"{suffix}-translated-articles.json"
+    articles_request.write_text(json.dumps({
+        "schema_version": "1.0", "manifest_path": str(manifest), "stage_id": f"{suffix}-articles",
+        "candidate_stage_manifest_path": str(candidate_stage),
+        "source_advance_manifest_path": str(advance_stage),
+        "translation_stage_manifest_paths": [str(path) for path in translations],
+        "expected_block_ids": [block["block_id"] for block in candidate_doc["blocks"]],
+        "allow_controlled_test": True,
+    }), encoding="utf-8")
+    _run_cli("draft_articles.py", "build", articles_request)
+    articles = manifest.parent / "workflow-stages" / f"{suffix}-articles" / "stage-manifest.json"
+    requirements_source_review = manifest.parent / "source-stages" / "review-001" / "stage-manifest.json"
+    requirements_source_advance = manifest.parent / "source-stages" / "advance-001" / "stage-manifest.json"
+    manifest, articles, requirements, sampling = audit_helper.prepare_bundle_inputs(
+        root, suffix=f"-{suffix}",
+        source_inputs=(manifest, candidate_stage, requirements_source_review, articles),
+        source_advance_path=requirements_source_advance, applicability_value="applicable",
+    )
     manifest_doc = json.loads(manifest.read_text(encoding="utf-8"))
     policy_path = Path(manifest_doc["policy_path"])
 
