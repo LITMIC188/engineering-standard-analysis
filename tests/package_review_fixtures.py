@@ -13,6 +13,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import types
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,14 +61,49 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review") -
     # sampling chain. Explicit applicability avoids the fixture's default
     # unknown applicability; its engineering tier intentionally remains for
     # professional authorization coverage in downstream acceptance tests.
-    manifest, articles, requirements, sampling = audit_helper.prepare_bundle_inputs(
-        root, suffix=f"-{suffix}", applicability_value="applicable",
-    )
+    sampling_module = importlib.import_module("tests.test_sampling_cli")
+    job_fixture = sampling_module.review_fixture.job_fixture.JobPreflightCliTests
+    original_prepare = job_fixture.prepare
+
+    def prepare_with_review_root(instance, fixture_root: Path, job_id: str = "JOB-001"):
+        source, jobs, request, pdf_bytes = original_prepare(instance, fixture_root, job_id)
+        request_doc = json.loads(request.read_text(encoding="utf-8"))
+        policy_path = Path(request_doc["policy_path"])
+        policy_doc = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy_doc["review_vault_roots"] = [str(review_root)]
+        policy_path.write_text(json.dumps(policy_doc), encoding="utf-8")
+        return source, jobs, request, pdf_bytes
+
+    pages: list[list[tuple[int, str]]] = [[]]
+
+    class SyntheticCanvas:
+        def __init__(self, path: str, *, pagesize: tuple[int, int]):
+            self.path = Path(path)
+
+        def drawString(self, x: int, y: int, text: str) -> None:
+            pages[-1].append((y, text))
+
+        def showPage(self) -> None:
+            pages.append([])
+
+        def save(self) -> None:
+            from tests.workflow_fixtures import text_pdf_pages
+            content = [[text for _, text in sorted(page, reverse=True)] for page in pages]
+            while content and not content[-1]:
+                content.pop()
+            self.path.write_bytes(text_pdf_pages(content))
+
+    reportlab = types.ModuleType("reportlab")
+    pdfgen = types.ModuleType("reportlab.pdfgen")
+    pdfgen.canvas = types.SimpleNamespace(Canvas=SyntheticCanvas)
+    reportlab.pdfgen = pdfgen
+    with patch.dict("sys.modules", {"reportlab": reportlab, "reportlab.pdfgen": pdfgen}), \
+            patch.object(job_fixture, "prepare", prepare_with_review_root):
+        manifest, articles, requirements, sampling = audit_helper.prepare_bundle_inputs(
+            root, suffix=f"-{suffix}", applicability_value="applicable",
+        )
     manifest_doc = json.loads(manifest.read_text(encoding="utf-8"))
     policy_path = Path(manifest_doc["policy_path"])
-    policy_doc = json.loads(policy_path.read_text(encoding="utf-8"))
-    policy_doc["review_vault_roots"] = [str(review_root)]
-    policy_path.write_text(json.dumps(policy_doc), encoding="utf-8")
 
     article_doc = json.loads(articles.read_text(encoding="utf-8"))
     article_inputs = {item["role"]: Path(item["path"]) for item in article_doc["inputs"]}
