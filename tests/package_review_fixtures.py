@@ -175,12 +175,11 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review") -
     # report, proving reference verification executed.
     catalog = root / f"{suffix}-reference-catalog.json"
     catalog.write_text(json.dumps({"schema_version": "1.0", "references": []}), encoding="utf-8")
-    source_review = manifest.parent / "source-stages" / "review-sampling" / "stage-manifest.json"
     reference_request = root / f"{suffix}-reference-check.json"
     reference_request.write_text(json.dumps({
         "schema_version": "1.0", "manifest_path": str(manifest),
         "stage_id": f"{suffix}-reference-check",
-        "source_review_stage_manifest_path": str(source_review),
+        "source_review_stage_manifest_path": str(requirements_source_review),
         "requirements_stage_manifest_path": str(requirements),
         "reference_catalog_path": str(catalog), "allow_controlled_test": True,
     }), encoding="utf-8")
