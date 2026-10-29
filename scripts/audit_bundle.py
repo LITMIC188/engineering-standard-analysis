@@ -123,6 +123,24 @@ def _source_only_semantic_basis(articles:dict[str,Any], articles_stage_manifest_
         "professional_source_only_blocks":professional_rows}
 
 
+def _item_source_only_semantic_basis(full_basis:dict[str,Any], articles:dict[str,Any],
+                                     scope_block_ids:set[str]) -> dict[str,Any]:
+    """Project full package applicability evidence into stable, item-local evidence."""
+    article_scope=sorted(scope_block_ids.intersection(full_basis["articles_scope_block_ids"]))
+    article_blocks={block["block_id"]:block for block in articles.get("blocks",[])
+        if isinstance(block,dict) and isinstance(block.get("block_id"),str)}
+    professional_rows=[row for row in full_basis["professional_source_only_blocks"]
+        if row["block_id"] in scope_block_ids]
+    source_langs={str(article_blocks[block_id].get("source_lang","")).strip().lower()
+        for block_id in article_scope if block_id in article_blocks}
+    source_langs.update(row["source_lang"] for row in professional_rows)
+    return {"source_langs":sorted(source_langs),"translation_required":False,
+        "translation_status":"not_required","articles_scope_block_ids":article_scope,
+        "scope_block_ids":sorted(scope_block_ids),
+        "professional_source_only_block_ids":[row["block_id"] for row in professional_rows],
+        "professional_source_only_blocks":professional_rows}
+
+
 def _exception(exception_type:str, *, details:dict[str,Any], item_ids:Sequence[str], requirement_ids:Sequence[str],
                status:str, evidence_hashes:list[str]) -> dict[str,Any]:
     scope={"type":exception_type,"details":details,"affected_item_ids":sorted(set(item_ids)),
@@ -286,7 +304,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
                             articles_stage_manifest_sha256,set(block_ids),source_blocks,typed_source_modes)
                         if basis is not None:
                             check["status"]="not_applicable_source_only"
-                            check["applicability_basis"]=basis
+                            check["applicability_basis"]=_item_source_only_semantic_basis(basis,articles,set(block_ids))
                     item_checks.append(check)
                     continue
                 for check_report in check_reports:
