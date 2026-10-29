@@ -19,6 +19,8 @@ from workflow_contract import (WorkflowError, build_workflow_stage_record, commi
 
 
 EXIT = {"complete": 0, "blocked": 2, "rejected": 3, "conflict": 4}
+SOURCE_ONLY_CHINESE_LANGS = {"zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw", "zh-hk", "zh-sg", "zh-mo",
+    "中文", "chinese"}
 
 
 def _say(status: str, code: str, files: list[str] | None = None, message: str = "") -> int:
@@ -69,6 +71,10 @@ def _same_source_block(left:dict[str,Any], right:dict[str,Any])->bool:
         canonical_json(left.get("source"))==canonical_json(right.get("source")))
 
 
+def _is_supported_chinese_lang(value:Any)->bool:
+    return isinstance(value,str) and value.strip().lower() in SOURCE_ONLY_CHINESE_LANGS
+
+
 def _source_only_semantic_basis(articles:dict[str,Any], articles_stage_manifest_path:Path|None,
                                 articles_stage_manifest_sha256:str|None, scope_block_ids:set[str],
                                 professional_source_blocks:dict[str,dict[str,Any]]|None=None,
@@ -84,7 +90,7 @@ def _source_only_semantic_basis(articles:dict[str,Any], articles_stage_manifest_
         report.get("status")!="complete" or report.get("translation_required") is not False or
         not report_rows or len(report_ids)!=len(report_rows) or len(set(report_ids))!=len(report_ids) or
         set(report_ids)!=set(source_ids) or len(source_ids)!=len(source_blocks) or
-        not languages or not all(lang in {"zh","zh-cn","zh-hans","zh-hant","中文","chinese"} or lang.startswith("zh-") for lang in languages) or
+        not languages or not all(_is_supported_chinese_lang(lang) for lang in languages) or
         any(row.get("translation_status")!="not_required" for row in report_rows) or
         not scope_block_ids):
         return None
@@ -99,7 +105,7 @@ def _source_only_semantic_basis(articles:dict[str,Any], articles_stage_manifest_
         block=professional_source_blocks.get(block_id)
         lang=str(block.get("source_lang","")).strip().lower() if isinstance(block,dict) else ""
         if (block is None or typed_source_modes.get(block_id)!="pending_review" or
-            not (lang in {"zh","zh-cn","zh-hans","zh-hant","中文","chinese"} or lang.startswith("zh-")) or
+            not _is_supported_chinese_lang(lang) or
             not isinstance(block.get("original_text"),str)):
             return None
         professional_rows.append({"block_id":block_id,"source_mode":"pending_review","source_lang":lang,
