@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/package_review_request.schema.json",
+  "title": "Package review submit request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "manifest_path", "stage_id", "bundle_stage_manifest_path",
+    "review_vault_verify_stage_manifest_path", "decision_path", "reviewer_config_path",
+    "allow_controlled_test"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "review_vault_verify_stage_manifest_path": {"type": "string", "minLength": 1},
+    "decision_path": {"type": "string", "minLength": 1},
+    "reviewer_config_path": {"type": "string", "minLength": 1},
+    "allow_controlled_test": {"type": "boolean"}
+  }
+}

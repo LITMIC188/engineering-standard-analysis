@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/package_review_ledger.schema.json",
+  "title": "Immutable package review ledger snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "job_id", "events"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "job_id": {"type": "string", "minLength": 1},
+    "events": {"type": "array", "minItems": 1, "items": {
+      "type": "object", "required": ["schema_version", "command", "status", "submission_id", "reviewer_id", "submitted_at", "package_id", "package_version", "scope_items", "scope_sha256", "decision"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "command": {"const": "submit"},
+        "status": {"enum": ["held", "revise_requested", "accepted"]},
+        "submission_id": {"type": "string"}, "reviewer_id": {"type": "string"},
+        "submitted_at": {"type": "string", "format": "date-time"}, "package_id": {"type": "string"},
+        "package_version": {"type": "string", "pattern": "^v-[a-f0-9]{32}$"},
+        "scope_items": {"type": "array", "minItems": 1}, "scope_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "decision": {"enum": ["accept", "revise", "hold"]}
+      }
+    }}
+  }
+}

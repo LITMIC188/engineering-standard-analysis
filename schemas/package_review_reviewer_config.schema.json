@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/package_review_reviewer_config.schema.json",
+  "title": "Package reviewer configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "reviewer_id", "display_name", "evidence_kind", "authorized_roles", "authorized_scope", "required_extra_roles", "config_evidence"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "reviewer_id": {"type": "string", "minLength": 1},
+    "display_name": {"type": "string", "minLength": 1},
+    "evidence_kind": {"enum": ["actual", "test_only"]},
+    "authorized_roles": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "authorized_scope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["standard_id", "edition", "topic", "package_id"],
+      "properties": {
+        "standard_id": {"type": "string", "minLength": 1},
+        "edition": {"type": "string", "minLength": 1},
+        "topic": {"type": "string", "minLength": 1},
+        "package_id": {"type": "string", "minLength": 1}
+      }
+    },
+    "required_extra_roles": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "config_evidence": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1},
+      "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}}}
+  }
+}

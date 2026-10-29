@@ -33,7 +33,8 @@ class AuditBundleCliTests(unittest.TestCase):
     def prepare_bundle_inputs(self, root: Path, suffix: str = "", field_value: str = "", summary_value: str = "A synthetic source obligation.",
                               source_inputs: tuple[Path,Path,Path,Path] | None = None,
                               source_mode: str = "ready", source_advance_path: Path | None = None,
-                              applicability_value: str = "unknown", second_item: bool = False) -> tuple[Path, Path, Path, Path]:
+                              applicability_value: str = "unknown", second_item: bool = False,
+                              requirement_level_value: str = "mandatory", risk_tier_value: str = "engineering") -> tuple[Path, Path, Path, Path]:
         from tests.test_sampling_cli import SamplingCliTests
         sys.path.insert(0,str(ROOT/"scripts"))
         manifest, candidate, review, articles = source_inputs or SamplingCliTests().prepare_chinese_articles(root)
@@ -54,8 +55,8 @@ class AuditBundleCliTests(unittest.TestCase):
         task=json.loads((task_stage.parent/"task.json").read_text(encoding="utf-8"))
         span={"block_id":block["block_id"],"start":0,"end":1,"quote":block["original_text"][:1]}
         result_body={"requirements":[{"block_id":block["block_id"],"source_spans":[span],
-            "summary":summary_value,"requirement_level":"mandatory","applicability":applicability_value,
-            "fields":[{"name":"limit","value":field_value,"source_spans":[span]}],"risk_tier":"engineering",
+            "summary":summary_value,"requirement_level":requirement_level_value,"applicability":applicability_value,
+            "fields":[{"name":"limit","value":field_value,"source_spans":[span]}],"risk_tier":risk_tier_value,
             "rationale":"Applicability and engineering interpretation remain pending.","topic_id":"topic-audit",
             "test_item_ids":["item-audit"]}]}
         if second_item:

@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/package_review_submission.schema.json",
+  "title": "Package review submission record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "command", "status", "code", "submission_id", "reviewer_id", "submitted_at", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "package_id", "package_version", "topic", "scope_items", "scope_sha256", "quality_epoch", "exception_dispositions", "decision", "reviewer_roles", "evidence_kind", "test_only", "decision_sha256", "reviewer_config_sha256", "approval_evidence", "vault_proof"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "command": {"const": "submit"},
+    "status": {"enum": ["held", "revise_requested", "accepted"]},
+    "code": {"enum": ["held", "revise_requested", "accepted"]},
+    "submission_id": {"type": "string", "minLength": 1}, "reviewer_id": {"type": "string", "minLength": 1},
+    "submitted_at": {"type": "string", "format": "date-time"}, "job_id": {"type": "string", "minLength": 1},
+    "input_identity": {"type": "string", "minLength": 1}, "standard_id": {"type": "string", "minLength": 1},
+    "edition": {"type": "string", "minLength": 1}, "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "package_id": {"type": "string", "minLength": 1}, "package_version": {"type": "string", "pattern": "^v-[a-f0-9]{32}$"},
+    "topic": {"type": "string", "minLength": 1},
+    "scope_items": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false,
+      "required": ["item_id", "content_sha256"], "properties": {"item_id": {"type": "string", "minLength": 1},
+      "content_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}}},
+    "scope_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "quality_epoch": {"type": "string", "minLength": 1},
+    "exception_dispositions": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["exception_id", "content_sha256", "disposition"], "properties": {"exception_id": {"type": "string"},
+      "content_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "disposition": {"enum": ["hold", "accept", "revise", "unresolved"]}}}},
+    "decision": {"enum": ["accept", "revise", "hold"]}, "reviewer_roles": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+    "evidence_kind": {"enum": ["actual", "test_only"]}, "test_only": {"type": "boolean"},
+    "decision_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "reviewer_config_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "approval_evidence": {"type": "array", "items": {"type": "object", "additionalProperties": false,
+      "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1},
+      "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}}},
+    "vault_proof": {
+      "type": "object", "additionalProperties": false, "required": ["review_vault_root", "transaction_id", "bundle_identity_sha256", "decision_relative_path", "reviewer_config_relative_path", "cli_identity"],
+      "properties": {
+        "review_vault_root": {"type": "string", "minLength": 1}, "transaction_id": {"type": "string", "minLength": 1},
+        "bundle_identity_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "decision_relative_path": {"type": "string", "minLength": 1}, "reviewer_config_relative_path": {"type": "string", "minLength": 1},
+        "cli_identity": {"type": "object", "required": ["executable", "vault_name", "vault_root"], "additionalProperties": false,
+          "properties": {"executable": {"type": "string"}, "vault_name": {"type": "string"}, "vault_root": {"type": "string"}}}
+      }
+    }
+  }
+}
