@@ -155,8 +155,10 @@ class AuditBundleCliTests(unittest.TestCase):
             self.assertEqual(source_projection["source_content_sha256"],hashlib.sha256(block["original_text"].encode("utf-8")).hexdigest())
             self.assertEqual(source_projection["source_mode"],"ready")
             self.assertEqual(identity["packages"][0]["items"],bundle["packages"][0]["items"])
-            self.assertTrue(any(exception["type"]=="semantic_not_executed" and exception["status"]=="not_executed"
+            self.assertFalse(any(exception["type"]=="semantic_not_executed"
                 for exception in bundle["packages"][0]["exceptions"]))
+            self.assertEqual(bundle["packages"][0]["semantic_status"],"not_applicable_source_only")
+            self.assertEqual(bundle["optional_checks"]["semantic"],"not_applicable_source_only")
             self.assertTrue(any(exception["type"]=="reference_not_executed" and exception["status"]=="not_executed"
                 for exception in bundle["packages"][0]["exceptions"]))
             self.assertTrue(any(exception["type"]=="applicability_unknown" and exception["status"]=="open"
@@ -303,7 +305,7 @@ class AuditBundleCliTests(unittest.TestCase):
             with self.assertRaises(WorkflowError) as denied:
                 load_bundle_stage(stage/"stage-manifest.json")
             self.assertEqual(denied.exception.code,"controlled_test_forbidden")
-            self.assertEqual(bundle["optional_checks"],{"semantic":"not_executed","reference":"not_executed"})
+            self.assertEqual(bundle["optional_checks"],{"semantic":"not_applicable_source_only","reference":"not_executed"})
             req_doc=json.loads((requirements.parent/"requirements.json").read_text(encoding="utf-8"))
             row=req_doc["requirements"][0]
             span=row["source_spans"][0]

@@ -94,6 +94,12 @@
           },
           "quality_epoch": {
             "$ref": "#/$defs/sha256"
+          },
+          "semantic_status": {
+            "enum": ["not_applicable_source_only"]
+          },
+          "semantic_applicability_basis": {
+            "$ref": "#/$defs/sourceOnlyBasis"
           }
         }
       }
@@ -130,6 +136,23 @@
     "sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
+    },
+    "sourceOnlyBasis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["articles_stage_manifest_path", "articles_stage_manifest_sha256", "articles_report_sha256", "source_langs", "translation_required", "translation_status", "articles_scope_block_ids", "scope_block_ids", "professional_source_only_block_ids", "professional_source_only_blocks"],
+      "properties": {
+        "articles_stage_manifest_path": {"type": "string", "minLength": 1},
+        "articles_stage_manifest_sha256": {"$ref": "#/$defs/sha256"},
+        "articles_report_sha256": {"$ref": "#/$defs/sha256"},
+        "source_langs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "translation_required": {"const": false},
+        "translation_status": {"const": "not_required"},
+        "articles_scope_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "scope_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "professional_source_only_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "professional_source_only_blocks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "source_mode", "source_lang", "source_lang_sha256", "source_content_sha256"], "properties": {"block_id": {"type": "string", "minLength": 1}, "source_mode": {"const": "pending_review"}, "source_lang": {"type": "string", "minLength": 1}, "source_lang_sha256": {"$ref": "#/$defs/sha256"}, "source_content_sha256": {"$ref": "#/$defs/sha256"}}}}
+      }
     },
     "executionKinds": {
       "type": "array",
@@ -367,6 +390,9 @@
                   "boolean",
                   "null"
                 ]
+              },
+              "applicability_basis": {
+                "$ref": "#/$defs/sourceOnlyBasis"
               }
             },
             "additionalProperties": false
@@ -509,6 +535,12 @@
         },
         "quality_epoch": {
           "$ref": "#/$defs/sha256"
+        },
+        "semantic_status": {
+          "enum": ["not_applicable_source_only"]
+        },
+        "semantic_applicability_basis": {
+          "$ref": "#/$defs/sourceOnlyBasis"
         }
       }
     }
