@@ -17,6 +17,57 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class AuditBundleSourceOnlyCliTests(unittest.TestCase):
+    def test_unknown_chinese_language_tag_does_not_make_semantic_scope_not_applicable(self) -> None:
+        helper = audit_bundle_fixtures.AuditBundleCliTests()
+        with tempfile.TemporaryDirectory(prefix="esa-audit-unknown-zh-language-") as temporary:
+            root = Path(temporary).resolve()
+            from tests.workflow_fixtures import prepare_ready_source
+
+            manifest, candidate, advance, _ = prepare_ready_source(root, source_lang="zh-nonsense")
+            review = manifest.parent / "source-stages" / "review-001" / "stage-manifest.json"
+            ready_ids = json.loads((advance.parent / "draft-input.json").read_text(encoding="utf-8"))["ready_for_draft"]
+            draft_request = root / "unknown-zh-articles-request.json"
+            draft_request.write_text(json.dumps({
+                "schema_version": "1.0",
+                "manifest_path": str(manifest),
+                "stage_id": "articles-unknown-zh-language-tag",
+                "candidate_stage_manifest_path": str(candidate),
+                "source_advance_manifest_path": str(advance),
+                "translation_stage_manifest_paths": [],
+                "expected_block_ids": ready_ids,
+                "allow_controlled_test": True,
+            }), encoding="utf-8")
+            built = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "draft_articles.py"),
+                "build", "--request", str(draft_request)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            articles = manifest.parent / "workflow-stages" / "articles-unknown-zh-language-tag" / "stage-manifest.json"
+            article_report = json.loads((articles.parent / "translation-report.json").read_text(encoding="utf-8"))
+            self.assertFalse(article_report["translation_required"])
+            self.assertTrue(all(row["translation_status"] == "not_required" for row in article_report["blocks"]))
+
+            source_inputs = (manifest, candidate, review, articles)
+            manifest, articles, requirements, sampling = helper.prepare_bundle_inputs(root,
+                applicability_value="applicable", source_inputs=source_inputs, source_advance_path=advance)
+            bundle_request = root / "unknown-zh-bundle-request.json"
+            bundle_request.write_text(json.dumps({
+                "schema_version": "1.0",
+                "manifest_path": str(manifest),
+                "stage_id": "bundle-unknown-zh-semantic-not-executed",
+                "articles_stage_manifest_path": str(articles),
+                "requirements_stage_manifest_paths": [str(requirements)],
+                "sampling_stage_manifest_path": str(sampling),
+                "allow_controlled_test": True,
+            }), encoding="utf-8")
+            rendered = helper.invoke("render", "--request", str(bundle_request))
+            self.assertEqual(rendered.returncode, 0, rendered.stdout + rendered.stderr)
+            stage = manifest.parent / "workflow-stages" / "bundle-unknown-zh-semantic-not-executed"
+            bundle = json.loads((stage / "bundle-manifest.json").read_text(encoding="utf-8"))
+            package = bundle["packages"][0]
+            self.assertEqual(bundle["optional_checks"]["semantic"], "not_executed")
+            self.assertEqual(package["semantic_status"], "not_executed")
+            self.assertNotIn("semantic_applicability_basis", package)
+            self.assertTrue(any(item["type"] == "semantic_not_executed" for item in package["exceptions"]))
+
     def test_chinese_source_only_scope_marks_semantic_review_not_applicable(self) -> None:
         helper = audit_bundle_fixtures.AuditBundleCliTests()
         with tempfile.TemporaryDirectory(prefix="esa-audit-source-only-") as temporary:
