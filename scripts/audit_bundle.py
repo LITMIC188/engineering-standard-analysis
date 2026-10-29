@@ -19,6 +19,8 @@ from workflow_contract import (WorkflowError, build_workflow_stage_record, commi
 
 
 EXIT = {"complete": 0, "blocked": 2, "rejected": 3, "conflict": 4}
+SOURCE_ONLY_CHINESE_LANGS = {"zh", "zh-cn", "zh-hans", "zh-hant", "zh-tw", "zh-hk", "zh-sg", "zh-mo",
+    "中文", "chinese"}
 
 
 def _say(status: str, code: str, files: list[str] | None = None, message: str = "") -> int:
@@ -69,6 +71,58 @@ def _same_source_block(left:dict[str,Any], right:dict[str,Any])->bool:
         canonical_json(left.get("source"))==canonical_json(right.get("source")))
 
 
+def _is_supported_chinese_lang(value:Any)->bool:
+    return isinstance(value,str) and value.strip().lower() in SOURCE_ONLY_CHINESE_LANGS
+
+
+def _source_only_semantic_basis(articles:dict[str,Any], articles_stage_manifest_path:Path|None,
+                                articles_stage_manifest_sha256:str|None, scope_block_ids:set[str],
+                                professional_source_blocks:dict[str,dict[str,Any]]|None=None,
+                                typed_source_modes:dict[str,str]|None=None) -> dict[str,Any]|None:
+    """Return reproducible semantic N/A evidence for a fully Chinese, untranslated articles stage."""
+    report=articles["report"]
+    report_rows=report.get("blocks",[])
+    source_blocks=articles.get("blocks",[])
+    report_ids=[row.get("block_id") for row in report_rows if isinstance(row,dict)]
+    source_ids=[block.get("block_id") for block in source_blocks if isinstance(block,dict)]
+    languages={str(block.get("source_lang","")).strip().lower() for block in source_blocks if isinstance(block,dict)}
+    if (articles_stage_manifest_path is None or not isinstance(articles_stage_manifest_sha256,str) or
+        report.get("status")!="complete" or report.get("translation_required") is not False or
+        not report_rows or len(report_ids)!=len(report_rows) or len(set(report_ids))!=len(report_ids) or
+        set(report_ids)!=set(source_ids) or len(source_ids)!=len(source_blocks) or
+        not languages or not all(_is_supported_chinese_lang(lang) for lang in languages) or
+        any(row.get("translation_status")!="not_required" for row in report_rows) or
+        not scope_block_ids):
+        return None
+    article_scope=scope_block_ids.intersection(set(report_ids))
+    professional_scope=scope_block_ids.difference(set(report_ids))
+    if article_scope and not article_scope.issubset(set(report_ids)):
+        return None
+    professional_source_blocks=professional_source_blocks or {}
+    typed_source_modes=typed_source_modes or {}
+    professional_rows=[]
+    for block_id in sorted(professional_scope):
+        block=professional_source_blocks.get(block_id)
+        lang=str(block.get("source_lang","")).strip().lower() if isinstance(block,dict) else ""
+        if (block is None or typed_source_modes.get(block_id)!="pending_review" or
+            not _is_supported_chinese_lang(lang) or
+            not isinstance(block.get("original_text"),str)):
+            return None
+        professional_rows.append({"block_id":block_id,"source_mode":"pending_review","source_lang":lang,
+            "source_lang_sha256":hashlib.sha256(lang.encode("utf-8")).hexdigest(),
+            "source_content_sha256":hashlib.sha256(block["original_text"].encode("utf-8")).hexdigest()})
+    report_path=articles["output_paths"].get("translation-report.json")
+    if report_path is None or not report_path.is_file():
+        return None
+    return {"articles_stage_manifest_path":str(articles_stage_manifest_path.resolve()),
+        "articles_stage_manifest_sha256":articles_stage_manifest_sha256,
+        "articles_report_sha256":hash_file(report_path),"source_langs":sorted(languages),
+        "translation_required":False,"translation_status":"not_required",
+        "articles_scope_block_ids":sorted(report_ids),"scope_block_ids":sorted(scope_block_ids),
+        "professional_source_only_block_ids":[row["block_id"] for row in professional_rows],
+        "professional_source_only_blocks":professional_rows}
+
+
 def _exception(exception_type:str, *, details:dict[str,Any], item_ids:Sequence[str], requirement_ids:Sequence[str],
                status:str, evidence_hashes:list[str]) -> dict[str,Any]:
     scope={"type":exception_type,"details":details,"affected_item_ids":sorted(set(item_ids)),
@@ -93,7 +147,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
                    evidence_hashes: list[str], page_images: dict[int,str] | None = None,
                    attachments: list[dict[str,str]] | None = None,
                    source_blocks: dict[str,dict[str,Any]] | None = None,
-                   quality_epoch: str | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
+                   quality_epoch: str | None = None, articles_stage_manifest_path:Path|None=None,
+                   articles_stage_manifest_sha256:str|None=None) -> tuple[dict[str, Any], dict[str, Any], dict[str, bytes]]:
     manifest = job["manifest"]
     raw_rows = [row for loaded in requirements for row in loaded["requirements"]["requirements"]]
     grouped: dict[str,list[dict[str,Any]]]={}
@@ -126,6 +181,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
     packages: list[dict[str, Any]] = []
     identity_entries: list[dict[str, Any]] = []
     files: dict[str, bytes] = {}
+    semantic_reports_present=any(report.get("_check_kind")=="semantic" for report in optional_reports)
     page_images=page_images or {}
     attachments=attachments or []
     block_map: dict[str,dict[str,Any]]={block["block_id"]:block for block in articles["blocks"]}
@@ -224,7 +280,14 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             for check_kind in ("semantic","reference"):
                 check_reports=[report for report in related if report["_check_kind"]==check_kind]
                 if not check_reports:
-                    item_checks.append({"kind":check_kind,"status":"not_executed","results":[],"cards":[],"unresolved_block_ids":[]})
+                    check:dict[str,Any]={"kind":check_kind,"status":"not_executed","results":[],"cards":[],"unresolved_block_ids":[]}
+                    if check_kind=="semantic" and not semantic_reports_present:
+                        basis=_source_only_semantic_basis(articles,articles_stage_manifest_path,
+                            articles_stage_manifest_sha256,set(block_ids),source_blocks,typed_source_modes)
+                        if basis is not None:
+                            check["status"]="not_applicable_source_only"
+                            check["applicability_basis"]=basis
+                    item_checks.append(check)
                     continue
                 for check_report in check_reports:
                     item_block_set=set(block_ids)
@@ -261,6 +324,10 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "quality_epoch":quality_epoch,"evidence":sorted(evidence_hashes +
             [sampling["plan"]["population_sha256"], _sha(articles["report"])])})[:32]
         item_block_ids={row["block_id"] for row in rows}
+        package_semantic_basis=None
+        if not semantic_reports and not semantic_reports_present:
+            package_semantic_basis=_source_only_semantic_basis(articles,articles_stage_manifest_path,
+                articles_stage_manifest_sha256,item_block_ids,source_blocks,typed_source_modes)
         semantic_open=any(item_block_ids.intersection(report.get("_unresolved_block_ids",[])) or
             any(item_block_ids.intersection({card.get("block_id")} if card.get("block_id") else set())
                 for card in report.get("_cards",[])) for report in semantic_reports)
@@ -323,7 +390,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
                 package_exceptions.append(_exception("semantic_unresolved",details={"unresolved_block_ids":sorted(unresolved_blocks)},
                     item_ids=unresolved_items,requirement_ids=unresolved_requirements,status="open",
                     evidence_hashes=[_sha({"unresolved_block_ids":sorted(unresolved_blocks)})]))
-        if not semantic_reports:
+        if not semantic_reports and package_semantic_basis is None:
             package_exceptions.append(_exception("semantic_not_executed",details={"check":"semantic"},
                 item_ids=item_ids,requirement_ids=requirement_ids,status="not_executed",evidence_hashes=[]))
         if not reference_reports:
@@ -336,7 +403,7 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "source_identity":source_id,"review_status":"pending","status":"draft",
             "professional_review_status":"pending","machine_pass_is_professional_approval":False,
             "unresolved_requirements":[row["requirement_id"] for row in rows if row["applicability"] == "unknown" or row["source_status"] != "ready_for_draft"],
-            "semantic_status":"not_executed" if not semantic_reports else ("open" if semantic_open else "checked_pending_professional_review"),
+            "semantic_status":"not_applicable_source_only" if package_semantic_basis is not None else ("not_executed" if not semantic_reports else ("open" if semantic_open else "checked_pending_professional_review")),
             "reference_status":"not_executed" if not reference_reports else ("open" if reference_open else "checked_pending_professional_review"),
             "open_card_ids":card_ids,
             "input_kind":input_kind,"execution_kind":execution_kind,
@@ -345,9 +412,15 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "optional_execution_kind":sorted(optional_execution_kinds),
             "model_execution_kind":sorted(model_execution_kinds),
             "evidence_kind":sorted(evidence_kinds)}
+        if package_semantic_basis is not None:
+            entry["semantic_applicability_basis"]=package_semantic_basis
         packages.append(entry)
-        identity_entries.append({"stable_id":stable_id,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,
-            "items":items,"exceptions":package_exceptions,"package_version":version,"quality_epoch":quality_epoch})
+        identity_entry:dict[str,Any]={"stable_id":stable_id,"topic":topic,"item_ids":item_ids,"requirement_ids":requirement_ids,
+            "items":items,"exceptions":package_exceptions,"package_version":version,"quality_epoch":quality_epoch}
+        if package_semantic_basis is not None:
+            identity_entry["semantic_status"]="not_applicable_source_only"
+            identity_entry["semantic_applicability_basis"]=package_semantic_basis
+        identity_entries.append(identity_entry)
         note_path=f"staging/packages/{stable_id}/{version}.md"
         lines=[_frontmatter({"esa_doc_kind":"audit_package_draft","esa_job_id":manifest["job_id"],
             "esa_standard_id":manifest["standard_id"],"esa_edition":manifest["edition"],
@@ -417,7 +490,8 @@ def _make_packages(job: dict[str, Any], articles: dict[str, Any], requirements: 
             "sampling_execution_kind":sorted(sampling_execution_kinds),
             "optional_execution_kind":sorted(optional_execution_kinds),
             "model_execution_kind":sorted(model_execution_kinds),"evidence_kind":sorted(evidence_kinds)},
-        "optional_checks":{"semantic":"not_executed" if not any(r.get("_check_kind")=="semantic" for r in optional_reports) else "pending_review",
+        "optional_checks":{"semantic":("not_applicable_source_only" if packages and all(p["semantic_status"]=="not_applicable_source_only" for p in packages)
+                            else "not_executed") if not any(r.get("_check_kind")=="semantic" for r in optional_reports) else "pending_review",
                             "reference":"not_executed" if not any(r.get("_check_kind")=="reference" for r in optional_reports) else "pending_review"},"professional_approval":False,
         "notes_created":len(packages),"unresolved_count":sum(len(p["unresolved_requirements"]) for p in packages)}
     identity_map={"schema_version":"1.0","source_identity":source_id,"packages":identity_entries,
@@ -534,7 +608,7 @@ def render(request_path: Path) -> int:
     evidence_hashes.extend(hash_file(path) for path in optional_stage_paths)
     page_images,attachments,image_bytes=_page_image_attachments(job,article_stage,requirements,source_blocks)
     report,identity_map,output_bytes=_make_packages(job,articles,requirements,sampling,optional_reports,evidence_hashes,
-        page_images,attachments,source_blocks,quality_epoch)
+        page_images,attachments,source_blocks,quality_epoch,articles_path,article_stage["manifest"]["manifest_sha256"])
     output_bytes.update(image_bytes)
     if report["test_only"] and (report["input_kind"]!="synthetic" or not request["allow_controlled_test"]):
         raise WorkflowError("controlled_test_forbidden","Only explicitly authorized synthetic test evidence may be used.")
@@ -625,7 +699,7 @@ def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool 
         [*request.get("semantic_stage_manifest_paths",[]),*request.get("reference_stage_manifest_paths",[])])
     page_images,attachments,image_bytes=_page_image_attachments(job,article_meta,requirements,source_blocks)
     report,identity,expected=_make_packages(job,articles,requirements,sampling,optional,evidence,page_images,attachments,
-        source_blocks,current_quality_epoch)
+        source_blocks,current_quality_epoch,req,article_meta["manifest"]["manifest_sha256"])
     expected.update(image_bytes)
     expected["bundle-request.json"]=canonical_json(request)
     expected["bundle-manifest.json"]=canonical_json(report)
