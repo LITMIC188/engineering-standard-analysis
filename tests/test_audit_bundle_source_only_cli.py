@@ -17,6 +17,61 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class AuditBundleSourceOnlyCliTests(unittest.TestCase):
+    def test_rebuilding_articles_under_new_stage_id_preserves_item_content_hashes(self) -> None:
+        helper = audit_bundle_fixtures.AuditBundleCliTests()
+        with tempfile.TemporaryDirectory(prefix="esa-audit-source-only-rebuilt-articles-") as temporary:
+            root = Path(temporary).resolve()
+            manifest, articles, requirements, sampling = helper.prepare_bundle_inputs(
+                root, second_item=True, applicability_value="applicable"
+            )
+            article_record = json.loads(articles.read_text(encoding="utf-8"))
+            inputs = {item["role"]: Path(item["path"]) for item in article_record["inputs"]}
+            article_report = json.loads((articles.parent / "translation-report.json").read_text(encoding="utf-8"))
+            expected_ids = [row["block_id"] for row in article_report["blocks"]]
+            rebuilt_stage_id = "articles-source-only-rebuilt-run"
+            rebuilt_request = root / "articles-rebuilt-request.json"
+            rebuilt_request.write_text(json.dumps({
+                "schema_version": "1.0",
+                "manifest_path": str(manifest),
+                "stage_id": rebuilt_stage_id,
+                "candidate_stage_manifest_path": str(inputs["candidate_stage_manifest"]),
+                "source_advance_manifest_path": str(inputs["source_advance_manifest"]),
+                "translation_stage_manifest_paths": [],
+                "expected_block_ids": expected_ids,
+                "allow_controlled_test": True,
+            }), encoding="utf-8")
+            rebuilt = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "draft_articles.py"),
+                "build", "--request", str(rebuilt_request)], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+            rebuilt_articles = manifest.parent / "workflow-stages" / rebuilt_stage_id / "stage-manifest.json"
+
+            def render_bundle(stage_id: str, article_stage: Path) -> dict[str, object]:
+                request = root / f"{stage_id}-request.json"
+                request.write_text(json.dumps({
+                    "schema_version": "1.0",
+                    "manifest_path": str(manifest),
+                    "stage_id": stage_id,
+                    "articles_stage_manifest_path": str(article_stage),
+                    "requirements_stage_manifest_paths": [str(requirements)],
+                    "sampling_stage_manifest_path": str(sampling),
+                    "allow_controlled_test": True,
+                }), encoding="utf-8")
+                rendered = helper.invoke("render", "--request", str(request))
+                self.assertEqual(rendered.returncode, 0, rendered.stdout + rendered.stderr)
+                return json.loads((manifest.parent / "workflow-stages" / stage_id / "bundle-manifest.json").read_text(
+                    encoding="utf-8"))
+
+            original_bundle = render_bundle("bundle-source-only-original-run", articles)
+            rebuilt_bundle = render_bundle("bundle-source-only-rebuilt-run", rebuilt_articles)
+            original_package = original_bundle["packages"][0]
+            rebuilt_package = rebuilt_bundle["packages"][0]
+            original_items = {item["item_id"]: item["content_sha256"] for item in original_package["items"]}
+            rebuilt_items = {item["item_id"]: item["content_sha256"] for item in rebuilt_package["items"]}
+            self.assertEqual(original_items, rebuilt_items,
+                "rebuilding identical source-only articles under a new stage ID must preserve item content hashes")
+            self.assertNotEqual(original_package["package_version"], rebuilt_package["package_version"],
+                "the package version may still reflect the rebuilt stage evidence")
+
     def test_unknown_chinese_language_tag_does_not_make_semantic_scope_not_applicable(self) -> None:
         helper = audit_bundle_fixtures.AuditBundleCliTests()
         with tempfile.TemporaryDirectory(prefix="esa-audit-unknown-zh-language-") as temporary:
@@ -121,10 +176,16 @@ class AuditBundleSourceOnlyCliTests(unittest.TestCase):
             semantic_check = next(item for item in package["items"][0]["content"]["related_checks"]
                                   if item["kind"] == "semantic")
             self.assertEqual(semantic_check["status"], "not_applicable_source_only")
-            self.assertEqual(semantic_check["applicability_basis"]["articles_stage_manifest_sha256"],
-                             package["semantic_applicability_basis"]["articles_stage_manifest_sha256"])
+            self.assertNotIn("articles_stage_manifest_path", semantic_check["applicability_basis"])
+            self.assertNotIn("articles_stage_manifest_sha256", semantic_check["applicability_basis"])
+            self.assertNotIn("articles_report_sha256", semantic_check["applicability_basis"])
             item_blocks = sorted(block["block_id"] for block in package["items"][0]["content"]["source_blocks"])
             self.assertEqual(semantic_check["applicability_basis"]["scope_block_ids"], item_blocks)
+            self.assertEqual(semantic_check["applicability_basis"]["articles_scope_block_ids"], item_blocks)
+            self.assertEqual(semantic_check["applicability_basis"]["source_langs"], ["zh"])
+            self.assertEqual(package["semantic_applicability_basis"]["articles_stage_manifest_path"], str(articles.resolve()))
+            self.assertEqual(package["semantic_applicability_basis"]["articles_stage_manifest_sha256"],
+                             article_record["manifest_sha256"])
             package_blocks = sorted({span["block_id"] for requirement in package["items"][0]["content"]["requirements"]
                                      for span in requirement["source_spans"]})
             self.assertEqual(package["semantic_applicability_basis"]["scope_block_ids"], package_blocks)

@@ -154,6 +154,20 @@
         "professional_source_only_blocks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "source_mode", "source_lang", "source_lang_sha256", "source_content_sha256"], "properties": {"block_id": {"type": "string", "minLength": 1}, "source_mode": {"const": "pending_review"}, "source_lang": {"type": "string", "minLength": 1}, "source_lang_sha256": {"$ref": "#/$defs/sha256"}, "source_content_sha256": {"$ref": "#/$defs/sha256"}}}}
       }
     },
+    "itemSourceOnlyBasis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_langs", "translation_required", "translation_status", "articles_scope_block_ids", "scope_block_ids", "professional_source_only_block_ids", "professional_source_only_blocks"],
+      "properties": {
+        "source_langs": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "translation_required": {"const": false},
+        "translation_status": {"const": "not_required"},
+        "articles_scope_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "scope_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "professional_source_only_block_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "professional_source_only_blocks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["block_id", "source_mode", "source_lang", "source_lang_sha256", "source_content_sha256"], "properties": {"block_id": {"type": "string", "minLength": 1}, "source_mode": {"const": "pending_review"}, "source_lang": {"type": "string", "minLength": 1}, "source_lang_sha256": {"$ref": "#/$defs/sha256"}, "source_content_sha256": {"$ref": "#/$defs/sha256"}}}}
+      }
+    },
     "executionKinds": {
       "type": "array",
       "items": {
@@ -392,7 +406,7 @@
                 ]
               },
               "applicability_basis": {
-                "$ref": "#/$defs/sourceOnlyBasis"
+                "$ref": "#/$defs/itemSourceOnlyBasis"
               }
             },
             "additionalProperties": false
