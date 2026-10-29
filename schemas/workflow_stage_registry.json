@@ -14,6 +14,7 @@
     "review_vault_apply": ["apply-report.json", "transaction-manifest.json"],
     "review_vault_verify": ["verify-report.json"],
     "review_vault_rollback": ["rollback-report.json"],
+    "package_review_submit": ["submission.json", "ledger.json"],
     "task_export": ["task.json", "task.md", "task-status.json"],
     "task_import": ["result.json", "import-report.json", "translation-draft.json"],
     "historical_import": ["batch-acceptance.json", "status-map.json", "unresolved.json"],
