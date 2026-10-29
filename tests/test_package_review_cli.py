@@ -256,6 +256,7 @@ class PackageReviewCliTests(unittest.TestCase):
     def _assert_package_review_submission(
             self, *, requirement_level: str = "mandatory", risk_tier: str = "engineering",
             case_name: str = "package-review", extra_decision_role: str | None = None,
+            decision_package_version: str | None = None,
             expected_status: str = "blocked", expected_code: str = "acceptance_pending") -> None:
         with tempfile.TemporaryDirectory(prefix="esa-pr-unknown-requirement-risk-") as temporary:
             root = Path(temporary).resolve()
@@ -292,7 +293,8 @@ class PackageReviewCliTests(unittest.TestCase):
                 "submitted_at": datetime.now(timezone.utc).isoformat(), "job_id": bundle["job_id"],
                 "input_identity": bundle["input_identity"], "standard_id": bundle["standard_id"],
                 "edition": bundle["edition"], "source_sha256": bundle["source_sha256"],
-                "package_id": package["stable_id"], "package_version": package["package_version"],
+                "package_id": package["stable_id"],
+                "package_version": decision_package_version or package["package_version"],
                 "topic": package["topic"], "scope_items": scope_items,
                 "scope_sha256": hashlib.sha256((json.dumps(scope_payload, ensure_ascii=False, sort_keys=True,
                     separators=(",", ":")) + "\n").encode("utf-8")).hexdigest(),
@@ -341,8 +343,8 @@ class PackageReviewCliTests(unittest.TestCase):
             }), encoding="utf-8")
             result = subprocess.run([sys.executable, "-X", "utf8", str(CLI), "submit", "--request", str(request)],
                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
-            self.assertEqual(result.returncode, 2 if expected_status == "blocked" else 3,
-                             result.stdout + result.stderr)
+            expected_exit = {"blocked": 2, "rejected": 3, "conflict": 4}[expected_status]
+            self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
             output = json.loads(result.stdout)
             self.assertEqual((output["status"], output["code"]), (expected_status, expected_code))
             self.assertFalse((manifest.parent / "workflow-stages" / "unknown-risk-submit").exists())
@@ -359,6 +361,11 @@ class PackageReviewCliTests(unittest.TestCase):
         self._assert_package_review_submission(
             case_name="unauthorized-extra-role", extra_decision_role="ungranted_role",
             expected_status="rejected", expected_code="reviewer_role_unauthorized")
+
+    def test_wrong_package_version_is_rejected_before_ledger_write(self) -> None:
+        self._assert_package_review_submission(
+            case_name="wrong-package-version", decision_package_version="v-" + "0" * 32,
+            expected_status="conflict", expected_code="package_version_mismatch")
 
     def test_revise_submission_records_package_level_revise_request(self) -> None:
         with tempfile.TemporaryDirectory(prefix="esa-pr-revise-") as temporary:
