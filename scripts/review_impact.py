@@ -283,6 +283,11 @@ def load_review_impact_stage(stage_manifest_path: str | Path, *, allow_controlle
     request = load_workflow_request(roles["request"], "review_impact_request")
     if request["allow_controlled_test"] and not allow_controlled_test:
         raise WorkflowError("controlled_test_forbidden", "This consumer has not authorized controlled test evidence.")
+    actual = {name: load_json(stage["output_paths"][name]) for name in OUTPUT_NAMES}
+    for name, schema in (("impact-report.json", "review_impact_report"),
+                         ("inherited-evidence.json", "review_impact_inherited_evidence"),
+                         ("review-queue.json", "review_impact_queue")):
+        _document(actual[name], schema)
     report, evidence, queue, loaded = _build_result(request)
     if request["stage_id"] != stage["manifest"]["stage_id"] or loaded["manifest_path"] != stage["job"]["manifest_path"]:
         raise WorkflowError("review_impact_stage_binding_mismatch", "The request stage ID or new job differs from the committed comparison stage.")
@@ -293,7 +298,6 @@ def load_review_impact_stage(stage_manifest_path: str | Path, *, allow_controlle
     if any(roles[key].resolve() != value.resolve() for key, value in expected_bindings.items()):
         raise WorkflowError("review_impact_stage_binding_mismatch", "Committed input paths differ from the hashed request bindings.")
     expected = {"impact-report.json": report, "inherited-evidence.json": evidence, "review-queue.json": queue}
-    actual = {name: load_json(stage["output_paths"][name]) for name in OUTPUT_NAMES}
     if actual != expected or stage["manifest"].get("request_sha256") != hashlib.sha256(canonical_json(request)).hexdigest():
         raise WorkflowError("review_impact_stage_stale", "Committed review-impact outputs no longer match current typed inputs.")
     return {"stage": stage, "impact_report": actual["impact-report.json"],
