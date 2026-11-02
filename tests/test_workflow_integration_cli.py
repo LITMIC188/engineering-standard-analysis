@@ -18,6 +18,93 @@ CLI = ROOT / "scripts" / "workflow.py"
 
 
 class WorkflowIntegrationCliTests(unittest.TestCase):
+    def test_workflow_inspects_cold_cache_entry_and_resumes_response_snapshot(self) -> None:
+        from tests import test_workflow_cli as workflow_cli_tests
+        from tests.workflow_fixtures import text_pdf_pages
+
+        helper = workflow_cli_tests.WorkflowCliTests()
+        self.addCleanup(helper.doCleanups)
+        root = helper.temporary_root()
+        cold_path, source = helper.make_request(root)
+        source.write_bytes(text_pdf_pages([["1 Scope", "A synthetic clause for cache inspection."]]))
+        cold_request = json.loads(cold_path.read_text(encoding="utf-8"))
+        cold_request["run_id"] = "cache-inspect-cold-001"
+        cold_request["cache_mode"] = "read_write"
+        cold_request["nodes"].append({
+            "node_id": "extract-cold", "command_kind": "source_text", "depends_on": ["register"],
+            "request": {"schema_version": "1.0", "stage_id": "cache-inspect-text",
+                        "source_lang": "en", "input_kind": "synthetic"},
+            "input_refs": [{"target_field": "/manifest_path", "node_id": "register",
+                            "output_name": "manifest.json"}],
+        })
+        cold_path.write_text(json.dumps(cold_request), encoding="utf-8")
+        helper.invoke("plan", cold_path, 0)
+        cold = helper.invoke("run", cold_path, 0)
+        cold_node = next(node for node in cold["nodes"] if node["node_id"] == "extract-cold")
+        self.assertEqual((cold_node["status"], cold_node["cache_status"]), ("complete", "miss"), cold_node)
+
+        manifest = root / "jobs" / "SYNTH-001" / "manifest.json"
+        job_root = manifest.parent.parent
+        policy_path = root / "policy.json"
+        cache_root = job_root / "workflow-cache"
+        cache_before = {path.name: path.read_bytes() for path in cache_root.glob("*.json")}
+        self.assertEqual(len(cache_before), 1)
+
+        inspect_input = json.loads(json.dumps(cold_request))
+        inspect_input.update(run_id="cache-inspect-input-001", manifest_path=str(manifest), cache_mode="off")
+        inspect_request_path = root / "workflow-cache-inspect-input.json"
+        inspect_request_path.write_text(json.dumps({
+            "schema_version": "1.0", "run_id": "cache-inspect-workflow-001",
+            "job_root": str(job_root), "policy_path": str(policy_path),
+            "manifest_path": str(manifest), "cache_mode": "off",
+            "nodes": [{"node_id": "inspect", "command_kind": "workflow_cache_inspect", "depends_on": [],
+                       "request": inspect_input, "input_refs": []}],
+        }), encoding="utf-8")
+        helper.invoke("plan", inspect_request_path, 0)
+        inspected = helper.invoke("run", inspect_request_path, 0)
+        self.assertEqual(inspected["status"], "complete", inspected)
+        inspect_node = inspected["nodes"][0]
+        self.assertEqual((inspect_node["status"], inspect_node["attempt"]), ("complete", 1), inspect_node)
+        self.assertEqual(set(inspect_node["output_paths"]), {"response.json"}, inspect_node)
+        self.assertNotIn("stage-manifest.json", inspect_node["output_paths"])
+        self.assertFalse((manifest.parent / "workflow-stages" / "inspect").exists())
+        response_path = Path(inspect_node["output_paths"]["response.json"])
+        response_bytes = response_path.read_bytes()
+        response = json.loads(response_bytes)
+        self.assertEqual((response["status"], response["code"]), ("complete", "cache_inspected"))
+        self.assertEqual(len(response["entries"]), 1)
+        entry = response["entries"][0]
+        self.assertEqual(entry["status"], "valid")
+        self.assertEqual(entry["original_run_id"], cold_request["run_id"])
+        self.assertEqual(entry["original_node_id"], "extract-cold")
+        self.assertEqual(entry["original_elapsed_ms"], cold_node["adapter_elapsed_ms"])
+        self.assertEqual(entry["output_paths"], cold_node["output_paths"])
+        expected_hashes = {
+            name: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            for name, path in cold_node["output_paths"].items()
+        }
+        self.assertEqual(entry["output_sha256"], expected_hashes)
+
+        completed_paths = dict(inspect_node["output_paths"])
+        for command in ("status", "resume"):
+            current = helper.invoke(command, inspect_request_path, 0)
+            current_node = current["nodes"][0]
+            self.assertEqual((current_node["status"], current_node["attempt"]), ("complete", 1), current_node)
+            self.assertEqual(current_node["output_paths"], completed_paths)
+            self.assertEqual(Path(current_node["output_paths"]["response.json"]).read_bytes(), response_bytes)
+            self.assertEqual({path.name: path.read_bytes() for path in cache_root.glob("*.json")}, cache_before)
+
+        cache_entry_path = next(cache_root.glob("*.json"))
+        damaged_entry = json.loads(cache_entry_path.read_text(encoding="utf-8"))
+        damaged_entry["manifest_sha256"] = "0" * 64
+        cache_entry_path.write_text(json.dumps(damaged_entry), encoding="utf-8")
+        for command in ("status", "resume"):
+            stale = helper.invoke(command, inspect_request_path, 4)
+            stale_node = stale["nodes"][0]
+            self.assertEqual(stale_node["status"], "stale", stale_node)
+            self.assertEqual(stale_node["output_paths"], completed_paths)
+            self.assertEqual(Path(completed_paths["response.json"]).read_bytes(), response_bytes)
+
     def test_duplicate_submission_in_new_run_keeps_original_stage_and_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="esa-wf-package-replay-") as temporary:
             root = Path(temporary).resolve()

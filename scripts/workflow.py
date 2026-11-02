@@ -66,10 +66,11 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "review_vault_rollback": ("review_vault.py", "rollback", "review_vault_request", "review_vault_rollback"),
     "package_review_submit": ("package_review.py", "submit", "package_review_request", "package_review_submit"),
     "package_review_status": ("package_review.py", "status", "package_review_request", "package_review_status"),
+    "workflow_cache_inspect": ("workflow_cache.py", "inspect", "workflow_request", "workflow_cache_inspect"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
 UNAVAILABLE = {
-    "quality_recheck", "quality_resume", "workflow_cache_inspect", "review_impact_compare",
+    "quality_recheck", "quality_resume", "review_impact_compare",
 }
 
 STAGE_TYPES = {
@@ -573,6 +574,10 @@ def _validate_plan_inputs(request: dict[str, Any], order: list[dict[str, Any]], 
                     raise WorkflowFailure("unsafe_activity_report_target")
                 predicted[node["node_id"]] = {"activity-report.json": str(target)}
                 continue
+            if kind == "workflow_cache_inspect":
+                _validate_cache_inspect_request(node_request, manifest_path)
+                predicted[node["node_id"]] = {}
+                continue
             if node_request.get("manifest_path") != str(manifest_path):
                 raise WorkflowFailure("registration_reference_required")
         _schema(node_request, adapter[2])
@@ -680,6 +685,12 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
             "preflight-report.json": manifest_path.parent / "preflight-report.json",
         }.items()}
     request = node.get("request", {})
+    if family == "workflow_cache_inspect":
+        response_path = _cache_inspect_response_path(node_record)
+        cache_snapshot = _replay_cache_inspect(node_record, manifest_path)
+        if response_path.read_bytes() != cache_snapshot:
+            raise WorkflowFailure("completed_output_changed")
+        return {"response.json": hash_file(response_path)}
     if family == "quality_status":
         from quality_control import resolve_quality_control
         result = resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
@@ -774,6 +785,57 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
             _replay_fixed_request(kind, node_record)
         return {name: hash_file(path) for name, path in typed["output_paths"].items()} | {"stage-manifest.json": hash_file(stage_manifest)}
     return {}
+
+
+def _validate_cache_inspect_request(request: dict[str, Any], manifest_path: Path) -> None:
+    """Require a complete nested workflow request scoped to this registered job and policy."""
+    _schema(request, "workflow_request")
+    if not isinstance(request.get("manifest_path"), str):
+        raise WorkflowFailure("cache_inspect_manifest_required")
+    nested_manifest = resolve_local_path(request["manifest_path"], require_exists=True)
+    if nested_manifest != manifest_path:
+        raise WorkflowFailure("cache_inspect_manifest_mismatch")
+    nested_root, nested_policy, _ = _job_scope(request)
+    registration = validate_job_manifest(manifest_path)["manifest"]
+    registered_policy = resolve_local_path(registration["policy_path"], require_exists=True)
+    if (nested_root != manifest_path.parent.parent or nested_policy != registered_policy):
+        raise WorkflowFailure("cache_inspect_job_scope_mismatch")
+    _dag(request)
+
+
+def _cache_inspect_response_path(node_record: dict[str, Any]) -> Path:
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    return request_path.parent / "response.json"
+
+
+def _validate_cache_inspect_response(response: Any) -> bytes:
+    if (not isinstance(response, dict) or set(response) != {"status", "code", "entries"}
+            or response.get("status") != "complete" or response.get("code") != "cache_inspected"
+            or not isinstance(response.get("entries"), list)
+            or any(not isinstance(entry, dict) for entry in response["entries"])):
+        raise WorkflowFailure("cache_inspection_response_invalid")
+    return canonical_json(response)
+
+
+def _replay_cache_inspect(node_record: dict[str, Any], manifest_path: Path) -> bytes:
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    request = load_workflow_request(request_path, "workflow_request")
+    _validate_cache_inspect_request(request, manifest_path)
+    script = Path(__file__).resolve().parent / "workflow_cache.py"
+    result = subprocess.run([sys.executable, "-X", "utf8", str(script), "inspect", "--request", str(request_path)],
+                           cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False)
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("completed_output_changed", "Cache inspection no longer returns a valid response.") from error
+    try:
+        snapshot = _validate_cache_inspect_response(response)
+    except WorkflowFailure as error:
+        raise WorkflowFailure("completed_output_changed", str(error)) from error
+    if result.returncode != 0:
+        raise WorkflowFailure("completed_output_changed", "Cache inspection no longer completes successfully.")
+    return snapshot
 
 
 def _package_review_completed_paths(kind: str, request: dict[str, Any], node_record: dict[str, Any],
@@ -912,6 +974,11 @@ def _verify_completed(node: dict[str, Any], record: dict[str, Any], manifest_pat
         expected_paths = {name: str(path.resolve()) for name, path in typed["output_paths"].items()}
         expected_paths["stage-manifest.json"] = str(stage_manifest.resolve())
         if record["output_paths"] != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] == "workflow_cache_inspect":
+        _validate_cache_inspect_request(request, manifest_path)
+        response_path = _cache_inspect_response_path(record).resolve()
+        if record.get("output_paths") != {"response.json": str(response_path)}:
             raise WorkflowFailure("completed_output_path_changed")
     elif node["command_kind"] in {"package_review_submit", "package_review_status"}:
         actual_paths = _package_review_completed_paths(
@@ -1114,7 +1181,14 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
         try:
             if adapter[3] in {"quality_status", "quality_record", "activity_record"}:
                 _atomic_write(node_dir / "response.json", canonical_json(child))
-            if adapter[3] in {"package_review_submit", "package_review_status"}:
+            if adapter[3] == "workflow_cache_inspect":
+                _validate_cache_inspect_request(bound, manifest_path)
+                snapshot = _validate_cache_inspect_response(child)
+                response_path = node_dir / "response.json"
+                _atomic_write(response_path, snapshot)
+                actual_paths = {"response.json": response_path}
+                hashes = {"response.json": hash_file(response_path)}
+            elif adapter[3] in {"package_review_submit", "package_review_status"}:
                 actual_paths = _package_review_completed_paths(
                     kind, bound, node_record, manifest_path, child.get("output_files"))
                 hashes = {name: hash_file(path) for name, path in actual_paths.items()}
@@ -1124,7 +1198,7 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
                 actual_paths = {}
             if adapter[3] == "registration":
                 actual_paths = {name: path for name, path in paths.items() if path.is_file()}
-            elif adapter[3] not in {"package_review_submit", "package_review_status"}:
+            elif adapter[3] not in {"package_review_submit", "package_review_status", "workflow_cache_inspect"}:
                 if adapter[3] == "quality_status":
                     actual_paths = {"response.json": node_dir / "response.json"}
                 elif adapter[3] == "quality_record":
