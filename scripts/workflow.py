@@ -1706,7 +1706,7 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
             if not hashes or not actual_paths:
                 raise WorkflowFailure("typed_output_missing")
             state = "complete"
-            if adapter[3] == "task_export":
+            if adapter[3] in {"task_export", "requirements_export", "semantic_export"}:
                 task_status_path = actual_paths.get("task-status.json")
                 if task_status_path and load_json(task_status_path).get("status") == "waiting_model":
                     state = "waiting_model"
