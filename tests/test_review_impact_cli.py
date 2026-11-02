@@ -376,6 +376,60 @@ class ReviewImpactCliTests(unittest.TestCase):
             self.assertEqual(stale.exception.code, "review_impact_stage_stale")
             self.assertEqual(paths["old_ledger"].read_bytes(), ledger_before)
 
+    def test_typed_consumer_rejects_non_boolean_test_only_in_each_report(self) -> None:
+        import hashlib
+
+        from tests.review_impact_fixtures import create_accepted_two_item_comparison, write_compare_request
+
+        with tempfile.TemporaryDirectory(prefix="esa-review-impact-strict-test-only-") as temporary:
+            paths = create_accepted_two_item_comparison(Path(temporary))
+            request = write_compare_request(paths, stage_id="impact-strict-test-only")
+            result = subprocess.run([sys.executable, "-X", "utf8", str(CLI), "compare", "--request", str(request)],
+                                    cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output_paths = [Path(value) for value in json.loads(result.stdout)["output_files"]]
+            stage_path = next(path for path in output_paths if path.name == "stage-manifest.json")
+            report_paths = [path for path in output_paths if path != stage_path]
+            self.assertEqual({path.name for path in report_paths},
+                             {"impact-report.json", "inherited-evidence.json", "review-queue.json"})
+            original_reports = {path: path.read_bytes() for path in report_paths}
+            original_manifest = stage_path.read_bytes()
+            ledger_before = paths["old_ledger"].read_bytes()
+
+            script_dir = str(ROOT / "scripts")
+            sys.path.insert(0, script_dir)
+            try:
+                import review_impact
+                from workflow_contract import workflow_stage_sha256
+                from job_contract import canonical_json
+            finally:
+                sys.path.remove(script_dir)
+
+            valid = review_impact.load_review_impact_stage(stage_path, allow_controlled_test=True)
+            self.assertTrue(valid["current"])
+            for report_path in report_paths:
+                with self.subTest(report=report_path.name):
+                    try:
+                        report = json.loads(original_reports[report_path])
+                        self.assertIs(report["test_only"], True)
+                        report["test_only"] = 1
+                        report_bytes = canonical_json(report)
+                        report_path.write_bytes(report_bytes)
+
+                        stage_record = json.loads(original_manifest)
+                        output_entry = next(item for item in stage_record["outputs"]
+                                            if item["path"] == report_path.name)
+                        output_entry["sha256"] = hashlib.sha256(report_bytes).hexdigest()
+                        stage_record["manifest_sha256"] = workflow_stage_sha256(stage_record)
+                        stage_path.write_bytes(canonical_json(stage_record))
+
+                        with self.assertRaises(review_impact.WorkflowError) as invalid_schema:
+                            review_impact.load_review_impact_stage(stage_path, allow_controlled_test=True)
+                        self.assertEqual(invalid_schema.exception.code, "invalid_document_schema")
+                        self.assertEqual(paths["old_ledger"].read_bytes(), ledger_before)
+                    finally:
+                        report_path.write_bytes(original_reports[report_path])
+                        stage_path.write_bytes(original_manifest)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
