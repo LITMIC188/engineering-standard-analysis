@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review impact inherited evidence references",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "code", "quality_epoch", "test_only", "items"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "status": {"type": "string"}, "code": {"type": "string"}, "quality_epoch": {"type": "string"}, "test_only": {"type": "boolean"},
+    "items": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["item_id", "original_submission_id", "original_reviewer_id", "original_submitted_at", "original_job_id", "original_package_id", "original_package_version", "original_scope_sha256", "original_scope_items", "original_decision", "approval_evidence", "original_review_stage_manifest_path", "original_review_stage_manifest_sha256", "test_only"], "properties": {
+      "item_id": {"type": "string"}, "original_submission_id": {"type": "string"}, "original_reviewer_id": {"type": "string"}, "original_submitted_at": {"type": "string"}, "original_job_id": {"type": "string"}, "original_package_id": {"type": "string"}, "original_package_version": {"type": "string"}, "original_scope_sha256": {"type": "string"}, "original_scope_items": {"type": "array"}, "original_decision": {"type": "string"}, "approval_evidence": {"type": "array"}, "original_review_stage_manifest_path": {"type": "string"}, "original_review_stage_manifest_sha256": {"type": "string"}, "test_only": {"type": "boolean"}
+    }}}
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review impact pending review queue",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "code", "quality_epoch", "test_only", "pending_package", "package_review_status", "pending_item_ids", "pending_exception_ids", "reasons"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "status": {"type": "string"}, "code": {"type": "string"}, "quality_epoch": {"type": "string"}, "test_only": {"type": "boolean"},
+    "pending_package": {"type": "boolean"}, "package_review_status": {"const": "pending_review"}, "pending_item_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}, "pending_exception_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}, "reasons": {"type": "array", "items": {"type": "string"}}
+  }
+}

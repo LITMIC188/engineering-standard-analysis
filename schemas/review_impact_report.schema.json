@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review impact comparison report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "status", "code", "old_package", "new_package", "quality_epoch", "test_only", "changed_item_ids", "affected_item_ids", "unknown_dependency_scope", "old_evidence_verified", "cache_impact", "reason_codes"],
+  "properties": {
+    "schema_version": {"const": "1.0"}, "status": {"enum": ["complete", "pending_review"]}, "code": {"type": "string"},
+    "old_package": {"type": "object", "additionalProperties": false, "required": ["package_id", "package_version"], "properties": {"package_id": {"type": "string"}, "package_version": {"type": "string"}}},
+    "new_package": {"type": "object", "additionalProperties": false, "required": ["package_id", "package_version"], "properties": {"package_id": {"type": "string"}, "package_version": {"type": "string"}}},
+    "quality_epoch": {"type": "string"}, "test_only": {"type": "boolean"},
+    "changed_item_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "affected_item_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "unknown_dependency_scope": {"type": "boolean"}, "old_evidence_verified": {"type": "boolean"},
+    "cache_impact": {"type": "object", "additionalProperties": false, "required": ["status", "persistent_invalidation_executed", "global_cache_marking_executed"], "properties": {"status": {"const": "unknown"}, "persistent_invalidation_executed": {"const": false}, "global_cache_marking_executed": {"const": false}}},
+    "reason_codes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+  }
+}

@@ -44,7 +44,8 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review",
                                 source_mode: str = "ready",
                                 source_lang: str = "en",
                                 requirement_level: str = "mandatory",
-                                risk_tier: str = "engineering") -> dict[str, Path | None]:
+                                risk_tier: str = "engineering",
+                                second_item: bool = False) -> dict[str, Path | None]:
     """Create a complete synthetic/test_only review bundle through public CLIs.
 
     Returned paths include the registered job manifest, final bundle stage,
@@ -138,6 +139,7 @@ def build_package_review_bundle(root: Path, *, suffix: str = "package-review",
         source_inputs=(manifest, candidate_stage, requirements_source_review, articles),
         source_mode=source_mode, source_advance_path=requirements_source_advance, applicability_value="applicable",
         requirement_level_value=requirement_level, risk_tier_value=risk_tier,
+        second_item=second_item,
     )
     manifest_doc = json.loads(manifest.read_text(encoding="utf-8"))
     policy_path = Path(manifest_doc["policy_path"])
