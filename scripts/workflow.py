@@ -69,11 +69,10 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "workflow_cache_inspect": ("workflow_cache.py", "inspect", "workflow_request", "workflow_cache_inspect"),
     "quality_recheck": ("quality_control.py", "recheck", "quality_control_recheck_request", "quality_recheck"),
     "quality_resume": ("quality_control.py", "resume", "quality_control_resume_request", "quality_resume"),
+    "review_impact_compare": ("review_impact.py", "compare", "review_impact_request", "review_impact_compare"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
-UNAVAILABLE = {
-    "review_impact_compare",
-}
+UNAVAILABLE: set[str] = set()
 
 STAGE_TYPES = {
     "task_export": "task_export", "task_import": "task_import",
@@ -86,6 +85,7 @@ STAGE_TYPES = {
     "review_vault_verify": "review_vault_verify", "review_vault_rollback": "review_vault_rollback",
     "package_review_submit": "package_review_submit", "package_review_status": "package_review_submit",
     "quality_recheck": "quality_recheck",
+    "review_impact_compare": "review_impact_compare",
 }
 SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
                       "source_advance": "source_advance"}
@@ -708,6 +708,21 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
     if family == "quality_resume":
         template = node.get("request", {})
         paths = _validate_quality_resume_completed(request, node_record, template, manifest_path)
+        return {name: hash_file(path) for name, path in paths.items()}
+    if family == "review_impact_compare":
+        from review_impact import load_review_impact_stage
+        stage_manifest = manifest_path.parent / "workflow-stages" / _safe_component(
+            request["stage_id"], "stage_id") / "stage-manifest.json"
+        typed = load_review_impact_stage(
+            stage_manifest, allow_controlled_test=bool(request.get("allow_controlled_test", False)))
+        registration = validate_job_manifest(manifest_path)["manifest"]
+        stage = typed["stage"]
+        if (stage["manifest"].get("request_sha256") != _sha(canonical_json(request))
+                or stage["manifest"].get("job_id") != registration["job_id"]
+                or Path(stage["job"]["manifest_path"]).resolve() != manifest_path.resolve()):
+            raise WorkflowFailure("review_impact_workflow_binding_mismatch")
+        paths = dict(typed["stage"]["output_paths"])
+        paths["stage-manifest.json"] = stage_manifest
         return {name: hash_file(path) for name, path in paths.items()}
     if family == "quality_recheck":
         typed, report = _validate_quality_recheck_stage(request, node_record, manifest_path)
