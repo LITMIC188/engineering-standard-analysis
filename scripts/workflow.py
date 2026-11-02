@@ -64,11 +64,12 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "review_vault_apply": ("review_vault.py", "apply", "review_vault_request", "review_vault_apply"),
     "review_vault_verify": ("review_vault.py", "verify", "review_vault_request", "review_vault_verify"),
     "review_vault_rollback": ("review_vault.py", "rollback", "review_vault_request", "review_vault_rollback"),
+    "package_review_submit": ("package_review.py", "submit", "package_review_request", "package_review_submit"),
+    "package_review_status": ("package_review.py", "status", "package_review_request", "package_review_status"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
 UNAVAILABLE = {
-    "quality_recheck", "quality_resume", "package_review_submit",
-    "package_review_status", "workflow_cache_inspect", "review_impact_compare",
+    "quality_recheck", "quality_resume", "workflow_cache_inspect", "review_impact_compare",
 }
 
 STAGE_TYPES = {
@@ -80,6 +81,7 @@ STAGE_TYPES = {
     "goldset_export": "goldset_export", "goldset_freeze": "goldset_freeze", "goldset_evaluate": "goldset_evaluate",
     "review_vault_plan": "review_vault_plan", "review_vault_apply": "review_vault_apply",
     "review_vault_verify": "review_vault_verify", "review_vault_rollback": "review_vault_rollback",
+    "package_review_submit": "package_review_submit", "package_review_status": "package_review_submit",
 }
 SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
                       "source_advance": "source_advance"}
@@ -739,6 +741,12 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
                 raise WorkflowFailure(error.code, str(error)) from error
         elif family == "review_vault_rollback":
             _validate_review_vault_rollback_snapshot(request, node_record, manifest_path, typed)
+        elif family in {"package_review_submit", "package_review_status"}:
+            from package_review import load_package_review_stage
+            loaded = load_package_review_stage(stage_manifest, allow_controlled_test=allow_controlled)
+            if (loaded["stage"]["manifest"]["request_sha256"] != _sha(canonical_json(request))
+                    or loaded["stage"]["job"]["manifest_path"] != manifest_path):
+                raise WorkflowFailure("package_review_request_binding_mismatch")
         elif family == "task_import":
             from workflow_task import load_translation_stage
             load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)

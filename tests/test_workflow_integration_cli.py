@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from tests.workflow_integration_fixtures import prepare_review_bundle, write_fake_obsidian
+from tests.workflow_integration_fixtures import prepare_review_bundle, prepare_package_submission, write_fake_obsidian
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +18,41 @@ CLI = ROOT / "scripts" / "workflow.py"
 
 
 class WorkflowIntegrationCliTests(unittest.TestCase):
+    def test_workflow_submits_package_once_and_status_preserves_original_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esa-wf-package-") as temporary:
+            root = Path(temporary).resolve()
+            prepared = prepare_package_submission(root)
+            manifest = prepared["manifest"]
+            request_path = root / "workflow-package.json"
+            request_path.write_text(json.dumps({"schema_version": "1.0", "run_id": "package-review-001",
+                "job_root": str(manifest.parent.parent), "manifest_path": str(manifest),
+                "policy_path": str(prepared["policy"]), "cache_mode": "off", "nodes": [
+                    {"node_id": "submit", "command_kind": "package_review_submit", "depends_on": [],
+                     "request": prepared["request"], "input_refs": []},
+                    {"node_id": "status", "command_kind": "package_review_status", "depends_on": ["submit"],
+                     "request": prepared["request"], "input_refs": []}]}), encoding="utf-8")
+            code, planned = self.invoke("plan", request_path)
+            self.assertEqual((code, planned["status"]), (0, "complete"), planned)
+            code, result = self.invoke("run", request_path)
+            self.assertEqual((code, result["status"]), (0, "complete"), result)
+            self.assertEqual([node["status"] for node in result["nodes"]], ["complete", "complete"])
+            paths = {node["node_id"]: node["output_paths"] for node in result["nodes"]}
+            self.assertEqual(paths["submit"], paths["status"])
+            snapshots = {name: Path(path).read_bytes() for name, path in paths["submit"].items()}
+            submission = json.loads(snapshots["submission.json"])
+            ledger = json.loads(snapshots["ledger.json"])
+            self.assertEqual(submission["status"], "accepted")
+            self.assertTrue(submission["test_only"])
+            for field in ("reviewer_id", "submitted_at", "scope_items", "approval_evidence"):
+                self.assertEqual(submission[field], prepared["decision"][field])
+            self.assertEqual(ledger["events"], [submission])
+            for command in ("status", "resume"):
+                code, replay = self.invoke(command, request_path)
+                self.assertEqual((code, replay["status"]), (0, "complete"), replay)
+                self.assertEqual({node["node_id"]: node["output_paths"] for node in replay["nodes"]}, paths)
+                self.assertEqual([node["attempt"] for node in replay["nodes"]], [1, 1])
+                self.assertEqual({name: Path(path).read_bytes() for name, path in paths["submit"].items()}, snapshots)
+
     def invoke(self, command: str, request_path: Path) -> tuple[int, dict]:
         result = subprocess.run([sys.executable, "-X", "utf8", str(CLI), command, "--request", str(request_path)],
                                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
