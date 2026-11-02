@@ -7,7 +7,7 @@ import copy
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
 import sys
@@ -21,11 +21,13 @@ from job_contract import (
     is_link_or_reparse,
     is_within,
     load_json,
+    paths_overlap,
     resolve_local_path,
     validate_job_manifest,
     validate_policy,
 )
-from workflow_contract import WorkflowError, load_workflow_request, validate_workflow_stage
+from workflow_contract import (WorkflowError, load_workflow_request, validate_workflow_document,
+                               validate_workflow_stage)
 
 
 EXIT = {"complete": 0, "pending": 0, "waiting_model": 2, "waiting_human": 2,
@@ -58,11 +60,13 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "goldset_evaluate": ("goldset.py", "evaluate", "goldset_evaluate_request", "goldset_evaluate"),
     "quality_record": ("quality_control.py", "record", "quality_control_record_request", "quality_record"),
     "quality_status": ("quality_control.py", "status", "quality_control_status_request", "quality_status"),
+    "review_vault_plan": ("review_vault.py", "plan", "review_vault_request", "review_vault_plan"),
+    "review_vault_apply": ("review_vault.py", "apply", "review_vault_request", "review_vault_apply"),
+    "review_vault_verify": ("review_vault.py", "verify", "review_vault_request", "review_vault_verify"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
 UNAVAILABLE = {
-    "quality_recheck", "quality_resume", "review_vault_plan",
-    "review_vault_apply", "review_vault_verify", "review_vault_rollback", "package_review_submit",
+    "quality_recheck", "quality_resume", "review_vault_rollback", "package_review_submit",
     "package_review_status", "workflow_cache_inspect", "review_impact_compare",
 }
 
@@ -73,6 +77,8 @@ STAGE_TYPES = {
     "sampling": "sampling", "reference": "reference_check", "audit_bundle": "audit_bundle",
     "historical": "historical_import",
     "goldset_export": "goldset_export", "goldset_freeze": "goldset_freeze", "goldset_evaluate": "goldset_evaluate",
+    "review_vault_plan": "review_vault_plan", "review_vault_apply": "review_vault_apply",
+    "review_vault_verify": "review_vault_verify",
 }
 SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
                       "source_advance": "source_advance"}
@@ -86,6 +92,128 @@ class WorkflowFailure(Exception):
 
 def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _validate_review_vault_plan_snapshot(request: dict[str, Any], node_record: dict[str, Any],
+                                         manifest_path: Path, typed: dict[str, Any]) -> None:
+    """Validate the immutable plan snapshot against its current typed inputs.
+
+    A plan records the Vault's state when planning ran. Its create/same actions
+    are historical evidence, so later apply writes do not invalidate that plan.
+    Current bundle and policy identity remain live validation requirements.
+    """
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    if not request_path.is_file() or _sha(canonical_json(load_json(request_path))) != node_record.get("request_sha256"):
+        raise WorkflowFailure("completed_request_changed")
+    if (typed["manifest"].get("stage_id") != request.get("stage_id")
+            or typed["manifest"].get("request_sha256") != _sha(canonical_json(request))):
+        raise WorkflowFailure("review_vault_plan_request_mismatch")
+    if request.get("allow_write") is not False or type(request.get("allow_controlled_test")) is not bool:
+        raise WorkflowFailure("review_vault_plan_authorization_mismatch")
+
+    from audit_bundle import load_bundle_stage
+
+    bundle_path = resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True)
+    bundle = load_bundle_stage(bundle_path, allow_controlled_test=request["allow_controlled_test"])
+    job_info = validate_job_manifest(manifest_path)
+    job_manifest = job_info["manifest"]
+    if request["allow_controlled_test"] and bundle["input_kind"] != "synthetic":
+        raise WorkflowFailure("controlled_test_forbidden")
+    if (resolve_local_path(request["manifest_path"], require_exists=True) != manifest_path
+            or bundle["stage"]["job"]["manifest_path"] != manifest_path
+            or resolve_local_path(request["policy_path"], require_exists=True)
+            != resolve_local_path(job_manifest["policy_path"], require_exists=True)):
+        raise WorkflowFailure("review_vault_plan_input_identity_mismatch")
+
+    expected_inputs = {
+        "request": request_path,
+        "job_manifest": manifest_path,
+        "bundle_stage_manifest": bundle_path,
+        "job_policy": resolve_local_path(request["policy_path"], require_exists=True),
+    }
+    actual_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                     for item in typed["manifest"]["inputs"]}
+    if actual_inputs != expected_inputs:
+        raise WorkflowFailure("review_vault_plan_inputs_mismatch")
+    if set(typed["output_paths"]) != {"plan-report.json"}:
+        raise WorkflowFailure("review_vault_plan_outputs_mismatch")
+
+    policy = load_json(resolve_local_path(request["policy_path"], require_exists=True))
+    roots = validate_policy(policy)
+    review_root = resolve_local_path(request["review_vault_root"], require_exists=True)
+    if (not review_root.is_dir()
+            or not any(os.path.normcase(str(review_root)) == os.path.normcase(str(root))
+                       for root in roots["review_vault_roots"])):
+        raise WorkflowFailure("review_root_not_allowed")
+    source_dir = resolve_local_path(job_manifest["source_pdf"], require_exists=True).parent
+    if paths_overlap(review_root, source_dir):
+        raise WorkflowFailure("review_root_overlap")
+
+    raw_scope = request.get("target_scope")
+    scope = PurePosixPath(raw_scope) if isinstance(raw_scope, str) else PurePosixPath(".")
+    windows_scope = PureWindowsPath(raw_scope) if isinstance(raw_scope, str) else PureWindowsPath(".")
+    if (not isinstance(raw_scope, str) or not raw_scope or "\\" in raw_scope or ":" in raw_scope
+            or scope.is_absolute() or windows_scope.is_absolute() or windows_scope.drive
+            or any(part in {"", ".", ".."} for part in scope.parts)
+            or any(part.endswith((".", " ")) or part.split(".", 1)[0].upper()
+                   in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                       *(f"LPT{i}" for i in range(1, 10))} for part in scope.parts)):
+        raise WorkflowFailure("unsafe_review_vault_scope")
+    target_dir = resolve_local_path(str(review_root.joinpath(*scope.parts)))
+    if not is_within(target_dir, review_root):
+        raise WorkflowFailure("path_outside_review_root")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise WorkflowFailure("target_scope_conflict")
+
+    report_path = typed["output_paths"].get("plan-report.json")
+    if report_path is None:
+        raise WorkflowFailure("typed_output_missing")
+    report = load_json(report_path)
+    validate_workflow_document(report, "review_vault_report")
+    expected_test_only = bool(bundle["test_only"] or request["allow_controlled_test"])
+    if (type(request.get("allow_controlled_test")) is not bool
+            or type(report.get("test_only")) is not bool
+            or report.get("command") != "plan" or report.get("status") != "complete"
+            or report.get("code") != "plan_ready"
+            or report.get("job_id") != job_manifest["job_id"]
+            or report.get("stage_id") != request["stage_id"]
+            or report.get("review_vault_root") != str(review_root)
+            or report.get("target_scope") != scope.as_posix()
+            or report.get("bundle_stage_manifest_path") != str(bundle_path)
+            or report.get("test_only") is not expected_test_only
+            or report.get("user_materials") != []):
+        raise WorkflowFailure("review_vault_plan_report_mismatch")
+
+    expected_files: dict[str, tuple[str, str]] = {}
+    casefolded_destinations: set[str] = set()
+    for source_relative, source_path in bundle["files"].items():
+        if not source_relative.startswith("staging/"):
+            continue
+        staging_relative = PurePosixPath(source_relative[len("staging/"):])
+        if (staging_relative.is_absolute() or not staging_relative.parts
+                or any(part in {"", ".", ".."} for part in staging_relative.parts)):
+            raise WorkflowFailure("unsafe_bundle_file")
+        destination = (scope / staging_relative).as_posix()
+        if destination.casefold() in casefolded_destinations:
+            raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+        casefolded_destinations.add(destination.casefold())
+        resolved_source = resolve_local_path(str(source_path), require_exists=True)
+        expected_files[destination] = (str(resolved_source), hash_file(resolved_source))
+    if not expected_files:
+        raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+    rows = report["files"]
+    reported_paths = [row["path"] for row in rows]
+    if len(reported_paths) != len(set(reported_paths)) or set(reported_paths) != set(expected_files):
+        raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+    for row in rows:
+        source, digest = expected_files[row["path"]]
+        action = row["action"]
+        before = row["before_sha256"]
+        if (row["source_path"] != source or row["sha256"] != digest
+                or action not in {"create", "same"}
+                or (action == "create" and before is not None)
+                or (action == "same" and before != digest)):
+            raise WorkflowFailure("review_vault_plan_file_snapshot_mismatch")
 
 
 def _self_hash(value: dict[str, Any]) -> str:
@@ -471,7 +599,24 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
     if stage_type:
         allow_controlled = bool(request.get("allow_controlled_test", False))
         typed = validate_workflow_stage(stage_manifest, expected_stage_type=stage_type, allow_controlled_test=allow_controlled)
-        if family == "task_import":
+        if family == "review_vault_plan":
+            # Keep the original create/same actions as immutable planning-time evidence.
+            _validate_review_vault_plan_snapshot(request, node_record, manifest_path, typed)
+        elif family == "review_vault_apply":
+            import review_vault
+            try:
+                review_vault.load_review_vault_transaction(
+                    stage_manifest, allow_controlled_test=allow_controlled)
+            except review_vault.ReviewVaultError as error:
+                raise WorkflowFailure(error.code, str(error)) from error
+        elif family == "review_vault_verify":
+            import review_vault
+            try:
+                review_vault.load_review_vault_verify_stage(
+                    stage_manifest, allow_controlled_test=allow_controlled)
+            except review_vault.ReviewVaultError as error:
+                raise WorkflowFailure(error.code, str(error)) from error
+        elif family == "task_import":
             from workflow_task import load_translation_stage
             load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)
         elif family == "requirements_import":

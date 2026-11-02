@@ -1,0 +1,163 @@
+"""Public workflow CLI integration for a synthetic review-Vault transaction."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from tests.workflow_integration_fixtures import prepare_review_bundle, write_fake_obsidian
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "scripts" / "workflow.py"
+
+
+class WorkflowIntegrationCliTests(unittest.TestCase):
+    def invoke(self, command: str, request_path: Path) -> tuple[int, dict]:
+        result = subprocess.run([sys.executable, "-X", "utf8", str(CLI), command, "--request", str(request_path)],
+                                cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False)
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            self.fail(f"workflow {command} returned invalid JSON: {result.stdout}\n{result.stderr}")
+        return result.returncode, payload
+
+    def test_workflow_runs_review_vault_plan_apply_verify_and_resumes_without_reapplying(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esa-wf-vault-") as temporary:
+            root = Path(temporary).resolve()
+            manifest, bundle_stage, policy_path, review_root = prepare_review_bundle(root)
+            vault_name = "Controlled Review"
+            executable, fake_log = write_fake_obsidian(root, review_root, vault_name)
+
+            def vault_request(stage_id: str, allow_write: bool) -> dict:
+                return {
+                    "schema_version": "1.0", "manifest_path": str(manifest), "stage_id": stage_id,
+                    "bundle_stage_manifest_path": str(bundle_stage), "policy_path": str(policy_path),
+                    "review_vault_root": str(review_root), "target_scope": "audit-packages",
+                    "vault_name": vault_name, "obsidian_executable": str(executable),
+                    "allow_write": allow_write, "allow_controlled_test": True,
+                }
+
+            request_path = root / "workflow-request.json"
+            request_path.write_text(json.dumps({
+                "schema_version": "1.0", "run_id": "vault-positive-001", "job_root": str(manifest.parent.parent),
+                "manifest_path": str(manifest), "policy_path": str(policy_path), "cache_mode": "off",
+                "nodes": [
+                    {"node_id": "plan", "command_kind": "review_vault_plan", "depends_on": [],
+                     "request": vault_request("workflow-vault-plan", False), "input_refs": []},
+                    {"node_id": "apply", "command_kind": "review_vault_apply", "depends_on": ["plan"],
+                     "request": vault_request("workflow-vault-apply", True), "input_refs": []},
+                    {"node_id": "verify", "command_kind": "review_vault_verify", "depends_on": ["apply"],
+                     "request": vault_request("workflow-vault-verify", False),
+                     "input_refs": [{"target_field": "/transaction_stage_manifest_path", "node_id": "apply",
+                                     "output_name": "stage-manifest.json"}]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            code, planned = self.invoke("plan", request_path)
+            self.assertEqual((code, planned["status"]), (0, "complete"), planned)
+            code, ran = self.invoke("run", request_path)
+            self.assertEqual(code, 0, ran)
+            self.assertEqual(ran["status"], "complete", ran)
+            self.assertEqual([node["status"] for node in ran["nodes"]], ["complete"] * 3, ran)
+            submitted_paths = {node["node_id"]: dict(node["output_paths"]) for node in ran["nodes"]}
+            submitted_bytes = {
+                node_id: {name: Path(path).read_bytes() for name, path in paths.items()}
+                for node_id, paths in submitted_paths.items()
+            }
+            submitted_attempts = {node["node_id"]: node["attempt"] for node in ran["nodes"]}
+            for node in ran["nodes"]:
+                self.assertIn("stage-manifest.json", node["output_paths"], node)
+                self.assertEqual(node["attempt"], 1, node)
+            apply_node = next(node for node in ran["nodes"] if node["node_id"] == "apply")
+            transaction_path = Path(apply_node["output_paths"]["transaction-manifest.json"])
+            transaction = json.loads(transaction_path.read_text(encoding="utf-8"))
+            self.assertEqual(transaction["state"], "committed")
+            self.assertTrue(transaction["test_only"])
+            files_before = {
+                item["path"]: (review_root / Path(*item["path"].split("/"))).read_bytes()
+                for item in transaction["files"]
+            }
+            self.assertTrue(files_before)
+            for item in transaction["files"]:
+                actual = files_before[item["path"]]
+                self.assertEqual(hashlib.sha256(actual).hexdigest(), item["sha256"])
+
+            invocations_before = fake_log.read_bytes()
+            self.assertIn(b"read", invocations_before)
+            verify_code, status = self.invoke("status", request_path)
+            self.assertEqual((verify_code, status["status"]), (0, "complete"), status)
+            resume_code, resumed = self.invoke("resume", request_path)
+            self.assertEqual((resume_code, resumed["status"]), (0, "complete"), resumed)
+            for response in (status, resumed):
+                by_node = {node["node_id"]: node for node in response["nodes"]}
+                self.assertEqual({node_id: node["output_paths"] for node_id, node in by_node.items()},
+                                 submitted_paths)
+                self.assertEqual({node_id: node["attempt"] for node_id, node in by_node.items()},
+                                 submitted_attempts)
+                self.assertEqual({node_id: {name: Path(path).read_bytes()
+                                            for name, path in node["output_paths"].items()}
+                                  for node_id, node in by_node.items()}, submitted_bytes)
+            self.assertEqual(fake_log.read_bytes(), invocations_before)
+            self.assertEqual({relative: (review_root / Path(*relative.split("/"))).read_bytes()
+                              for relative in files_before}, files_before)
+
+    def test_workflow_rejects_unauthorized_and_production_vault_apply_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esa-wf-vault-deny-") as temporary:
+            root = Path(temporary).resolve()
+            manifest, bundle_stage, policy_path, review_root = prepare_review_bundle(root)
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            production_root = Path(policy["production_roots"][0]).resolve()
+            production_root.mkdir(parents=True, exist_ok=True)
+            vault_name = "Controlled Review"
+            executable, fake_log = write_fake_obsidian(root, review_root, vault_name)
+
+            def vault_snapshot(target: Path) -> dict[str, bytes]:
+                return {path.relative_to(target).as_posix(): path.read_bytes()
+                        for path in target.rglob("*") if path.is_file()}
+
+            def exercise_rejection(run_id: str, stage_id: str, target_root: Path, allow_write: bool,
+                                   expected_exit: int, expected_workflow_status: str,
+                                   expected_node_status: str, expected_code: str) -> None:
+                request_path = root / f"{run_id}-request.json"
+                request_path.write_text(json.dumps({
+                    "schema_version": "1.0", "run_id": run_id,
+                    "job_root": str(manifest.parent.parent), "manifest_path": str(manifest),
+                    "policy_path": str(policy_path), "cache_mode": "off",
+                    "nodes": [{
+                        "node_id": "apply", "command_kind": "review_vault_apply", "depends_on": [],
+                        "request": {
+                            "schema_version": "1.0", "manifest_path": str(manifest),
+                            "stage_id": stage_id, "bundle_stage_manifest_path": str(bundle_stage),
+                            "policy_path": str(policy_path), "review_vault_root": str(target_root),
+                            "target_scope": "audit-packages", "vault_name": vault_name,
+                            "obsidian_executable": str(executable), "allow_write": allow_write,
+                            "allow_controlled_test": True,
+                        },
+                        "input_refs": [],
+                    }],
+                }, ensure_ascii=False), encoding="utf-8")
+
+                planned_code, planned = self.invoke("plan", request_path)
+                self.assertEqual((planned_code, planned["status"]), (0, "complete"), planned)
+                vaults_before = {str(path): vault_snapshot(path) for path in (review_root, production_root)}
+                fake_log_before = fake_log.read_bytes() if fake_log.exists() else None
+                run_code, result = self.invoke("run", request_path)
+                self.assertEqual(run_code, expected_exit, result)
+                self.assertEqual(result["status"], expected_workflow_status, result)
+                node = next(item for item in result["nodes"] if item["node_id"] == "apply")
+                self.assertEqual((node["status"], node["code"]), (expected_node_status, expected_code), node)
+                self.assertEqual({str(path): vault_snapshot(path) for path in (review_root, production_root)},
+                                 vaults_before)
+                fake_log_after = fake_log.read_bytes() if fake_log.exists() else None
+                self.assertEqual(fake_log_after, fake_log_before)
+
+            exercise_rejection("vault-denied-write-001", "vault-denied-write-apply", review_root, False,
+                               2, "blocked", "blocked", "write_not_authorized")
+            exercise_rejection("vault-denied-production-001", "vault-denied-production-apply", production_root, True,
+                               3, "failed", "failed", "review_root_not_allowed")
