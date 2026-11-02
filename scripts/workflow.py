@@ -63,10 +63,11 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "review_vault_plan": ("review_vault.py", "plan", "review_vault_request", "review_vault_plan"),
     "review_vault_apply": ("review_vault.py", "apply", "review_vault_request", "review_vault_apply"),
     "review_vault_verify": ("review_vault.py", "verify", "review_vault_request", "review_vault_verify"),
+    "review_vault_rollback": ("review_vault.py", "rollback", "review_vault_request", "review_vault_rollback"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
 UNAVAILABLE = {
-    "quality_recheck", "quality_resume", "review_vault_rollback", "package_review_submit",
+    "quality_recheck", "quality_resume", "package_review_submit",
     "package_review_status", "workflow_cache_inspect", "review_impact_compare",
 }
 
@@ -78,7 +79,7 @@ STAGE_TYPES = {
     "historical": "historical_import",
     "goldset_export": "goldset_export", "goldset_freeze": "goldset_freeze", "goldset_evaluate": "goldset_evaluate",
     "review_vault_plan": "review_vault_plan", "review_vault_apply": "review_vault_apply",
-    "review_vault_verify": "review_vault_verify",
+    "review_vault_verify": "review_vault_verify", "review_vault_rollback": "review_vault_rollback",
 }
 SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
                       "source_advance": "source_advance"}
@@ -214,6 +215,126 @@ def _validate_review_vault_plan_snapshot(request: dict[str, Any], node_record: d
                 or (action == "create" and before is not None)
                 or (action == "same" and before != digest)):
             raise WorkflowFailure("review_vault_plan_file_snapshot_mismatch")
+
+
+def _validate_review_vault_rollback_snapshot(request: dict[str, Any], node_record: dict[str, Any],
+                                             manifest_path: Path, typed: dict[str, Any]) -> None:
+    """Validate rollback outputs without invoking the mutating rollback CLI again."""
+    if set(typed["output_paths"]) != {"rollback-report.json"}:
+        raise WorkflowFailure("review_vault_rollback_outputs_mismatch")
+    report = load_json(typed["output_paths"]["rollback-report.json"])
+    validate_workflow_document(report, "review_vault_report")
+    if (type(report.get("test_only")) is not bool
+            or report.get("command") != "rollback" or report.get("status") != "complete"
+            or report.get("code") != "rollback_complete" or report.get("user_materials") != []
+            or report.get("next_steps") != []):
+        raise WorkflowFailure("review_vault_rollback_report_invalid")
+
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    saved_request = load_workflow_request(request_path, "review_vault_request")
+    if (_sha(canonical_json(saved_request)) != node_record.get("request_sha256")
+            or saved_request != request):
+        raise WorkflowFailure("completed_request_changed")
+    if (typed["manifest"].get("stage_id") != request.get("stage_id")
+            or typed["manifest"].get("request_sha256") != _sha(canonical_json(request))
+            or request.get("allow_write") is not True
+            or type(request.get("allow_controlled_test")) is not bool):
+        raise WorkflowFailure("review_vault_rollback_request_mismatch")
+
+    transaction_stage_path = resolve_local_path(request["transaction_stage_manifest_path"], require_exists=True)
+    import review_vault
+
+    try:
+        loaded = review_vault.load_review_vault_transaction(
+            transaction_stage_path, allow_controlled_test=request["allow_controlled_test"])
+    except review_vault.ReviewVaultError as error:
+        raise WorkflowFailure(error.code, str(error)) from error
+    transaction = loaded["transaction"]
+    apply_stage = loaded["stage"]["manifest"]
+    apply_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                    for item in apply_stage["inputs"]}
+    apply_request_path = apply_inputs.get("request")
+    if apply_request_path is None:
+        raise WorkflowFailure("review_vault_rollback_transaction_request_missing")
+    apply_request = load_workflow_request(apply_request_path, "review_vault_request")
+
+    request_path_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                           for item in typed["manifest"]["inputs"]}
+    expected_inputs = {
+        "request": request_path,
+        "job_manifest": manifest_path,
+        "bundle_stage_manifest": resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True),
+        "job_policy": resolve_local_path(request["policy_path"], require_exists=True),
+        "transaction_manifest": loaded["transaction_path"],
+    }
+    if request_path_inputs != expected_inputs:
+        raise WorkflowFailure("review_vault_rollback_inputs_mismatch")
+
+    if (apply_stage.get("stage_type") != "review_vault_apply"
+            or apply_request.get("allow_write") is not True
+            or apply_stage.get("job_id") != typed["manifest"].get("job_id")):
+        raise WorkflowFailure("review_vault_rollback_transaction_request_mismatch")
+    if (resolve_local_path(request["manifest_path"], require_exists=True)
+            != loaded["stage"]["job"]["manifest_path"]
+            or resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True)
+            != resolve_local_path(transaction["bundle_stage_manifest_path"], require_exists=True)
+            or resolve_local_path(request["policy_path"], require_exists=True)
+            != resolve_local_path(apply_request["policy_path"], require_exists=True)
+            or resolve_local_path(request["review_vault_root"], require_exists=True)
+            != resolve_local_path(transaction["review_vault_root"], require_exists=True)
+            or request.get("target_scope") != transaction.get("target_scope")):
+        raise WorkflowFailure("review_vault_rollback_transaction_request_mismatch")
+
+    raw_scope = request.get("target_scope")
+    scope = PurePosixPath(raw_scope) if isinstance(raw_scope, str) else PurePosixPath(".")
+    windows_scope = PureWindowsPath(raw_scope) if isinstance(raw_scope, str) else PureWindowsPath(".")
+    if (not isinstance(raw_scope, str) or not raw_scope or "\\" in raw_scope or ":" in raw_scope
+            or scope.is_absolute() or windows_scope.is_absolute() or windows_scope.drive
+            or any(part in {"", ".", ".."} for part in scope.parts)
+            or transaction.get("target_scope") != scope.as_posix()
+            or transaction.get("test_only") is not report.get("test_only")
+            or report.get("job_id") != typed["manifest"].get("job_id")
+            or report.get("stage_id") != request.get("stage_id")
+            or report.get("review_vault_root") != transaction.get("review_vault_root")
+            or report.get("target_scope") != transaction.get("target_scope")
+            or report.get("bundle_stage_manifest_path") != transaction.get("bundle_stage_manifest_path")
+            or report.get("transaction_id") != transaction.get("transaction_id")
+            or resolve_local_path(report.get("transaction_stage_manifest_path", ""), require_exists=True)
+            != transaction_stage_path):
+        raise WorkflowFailure("review_vault_rollback_identity_mismatch")
+
+    review_root = resolve_local_path(transaction["review_vault_root"], require_exists=True)
+    transaction_files = transaction["files"]
+    report_files = report["files"]
+    transaction_by_path = {item["path"]: item for item in transaction_files}
+    report_by_path = {item["path"]: item for item in report_files}
+    if (len(transaction_by_path) != len(transaction_files)
+            or len(report_by_path) != len(report_files)
+            or set(report_by_path) != set(transaction_by_path)):
+        raise WorkflowFailure("review_vault_rollback_file_set_mismatch")
+    for relative_path, item in transaction_by_path.items():
+        relative = PurePosixPath(relative_path)
+        windows_relative = PureWindowsPath(relative_path)
+        if (not relative.parts or relative.is_absolute() or windows_relative.is_absolute()
+                or windows_relative.drive or "\\" in relative_path or ":" in relative_path
+                or any(part in {"", ".", ".."} for part in relative.parts)
+                or not relative.is_relative_to(scope)):
+            raise WorkflowFailure("unsafe_review_vault_transaction_path")
+        target = resolve_local_path(str(review_root.joinpath(*relative.parts)))
+        if not is_within(target, review_root):
+            raise WorkflowFailure("path_outside_review_root")
+        outcome = report_by_path[relative_path]
+        if any(outcome[field] != item[field] for field in ("path", "source_path", "sha256", "before_sha256")):
+            raise WorkflowFailure("review_vault_rollback_file_identity_mismatch")
+        if item["action"] == "created":
+            if outcome["action"] != "removed" or target.exists():
+                raise WorkflowFailure("review_vault_rollback_created_file_remains")
+        elif item["action"] == "same":
+            if (outcome["action"] != "preserved_external" or not target.is_file()
+                    or hash_file(target) != item["sha256"]):
+                raise WorkflowFailure("review_vault_rollback_preserved_file_changed")
+        else:
+            raise WorkflowFailure("review_vault_rollback_transaction_action_invalid")
 
 
 def _self_hash(value: dict[str, Any]) -> str:
@@ -616,6 +737,8 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
                     stage_manifest, allow_controlled_test=allow_controlled)
             except review_vault.ReviewVaultError as error:
                 raise WorkflowFailure(error.code, str(error)) from error
+        elif family == "review_vault_rollback":
+            _validate_review_vault_rollback_snapshot(request, node_record, manifest_path, typed)
         elif family == "task_import":
             from workflow_task import load_translation_stage
             load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)

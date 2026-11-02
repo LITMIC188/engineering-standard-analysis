@@ -161,3 +161,104 @@ class WorkflowIntegrationCliTests(unittest.TestCase):
                                2, "blocked", "blocked", "write_not_authorized")
             exercise_rejection("vault-denied-production-001", "vault-denied-production-apply", production_root, True,
                                3, "failed", "failed", "review_root_not_allowed")
+
+    def test_workflow_rolls_back_owned_vault_files_and_preserves_preexisting_files_then_resumes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esa-wf-vault-rollback-") as temporary:
+            root = Path(temporary).resolve()
+            manifest, bundle_stage, policy_path, review_root = prepare_review_bundle(root)
+            vault_name = "Controlled Review"
+            executable, fake_log = write_fake_obsidian(root, review_root, vault_name)
+            preexisting_source = bundle_stage.parent / "staging" / "index.md"
+            preexisting_path = review_root / "audit-packages" / "index.md"
+            preexisting_path.parent.mkdir(parents=True)
+            preexisting_bytes = preexisting_source.read_bytes()
+            preexisting_path.write_bytes(preexisting_bytes)
+
+            def vault_request(stage_id: str, allow_write: bool) -> dict:
+                return {
+                    "schema_version": "1.0", "manifest_path": str(manifest), "stage_id": stage_id,
+                    "bundle_stage_manifest_path": str(bundle_stage), "policy_path": str(policy_path),
+                    "review_vault_root": str(review_root), "target_scope": "audit-packages",
+                    "vault_name": vault_name, "obsidian_executable": str(executable),
+                    "allow_write": allow_write, "allow_controlled_test": True,
+                }
+
+            request_path = root / "workflow-rollback-request.json"
+            request_path.write_text(json.dumps({
+                "schema_version": "1.0", "run_id": "vault-rollback-001",
+                "job_root": str(manifest.parent.parent), "manifest_path": str(manifest),
+                "policy_path": str(policy_path), "cache_mode": "off",
+                "nodes": [
+                    {"node_id": "plan", "command_kind": "review_vault_plan", "depends_on": [],
+                     "request": vault_request("rollback-workflow-plan", False), "input_refs": []},
+                    {"node_id": "apply", "command_kind": "review_vault_apply", "depends_on": ["plan"],
+                     "request": vault_request("rollback-workflow-apply", True), "input_refs": []},
+                    {"node_id": "rollback", "command_kind": "review_vault_rollback", "depends_on": ["apply"],
+                     "request": vault_request("rollback-workflow-rollback", True),
+                     "input_refs": [{"target_field": "/transaction_stage_manifest_path", "node_id": "apply",
+                                     "output_name": "stage-manifest.json"}]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            planned_code, planned = self.invoke("plan", request_path)
+            self.assertEqual((planned_code, planned["status"]), (0, "complete"), planned)
+            run_code, ran = self.invoke("run", request_path)
+            self.assertEqual(run_code, 0, ran)
+            self.assertEqual(ran["status"], "complete", ran)
+            self.assertEqual([node["status"] for node in ran["nodes"]], ["complete"] * 3, ran)
+            run_nodes = {node["node_id"]: node for node in ran["nodes"]}
+            submitted_paths = {node_id: dict(node["output_paths"]) for node_id, node in run_nodes.items()}
+            submitted_bytes = {
+                node_id: {name: Path(path).read_bytes() for name, path in paths.items()}
+                for node_id, paths in submitted_paths.items()
+            }
+            submitted_attempts = {node_id: node["attempt"] for node_id, node in run_nodes.items()}
+            for node in ran["nodes"]:
+                self.assertIn("stage-manifest.json", node["output_paths"], node)
+                self.assertEqual(node["attempt"], 1, node)
+
+            apply_node = run_nodes["apply"]
+            transaction_path = Path(apply_node["output_paths"]["transaction-manifest.json"])
+            transaction = json.loads(transaction_path.read_text(encoding="utf-8"))
+            self.assertEqual(transaction["state"], "committed")
+            self.assertTrue(transaction["test_only"])
+            same_files = [item for item in transaction["files"] if item["action"] == "same"]
+            created_files = [item for item in transaction["files"] if item["action"] == "created"]
+            self.assertTrue(same_files)
+            self.assertTrue(created_files)
+            self.assertEqual((review_root / same_files[0]["path"]).read_bytes(), preexisting_bytes)
+
+            rollback_node = run_nodes["rollback"]
+            self.assertIn("rollback-report.json", rollback_node["output_paths"])
+            rollback_report = json.loads(Path(rollback_node["output_paths"]["rollback-report.json"])
+                                         .read_text(encoding="utf-8"))
+            self.assertEqual((rollback_report["status"], rollback_report["code"]),
+                             ("complete", "rollback_complete"))
+            self.assertEqual(rollback_report["transaction_id"], transaction["transaction_id"])
+            outcomes = {item["path"]: item["action"] for item in rollback_report["files"]}
+            for item in created_files:
+                self.assertEqual(outcomes[item["path"]], "removed")
+                self.assertFalse((review_root / item["path"]).exists())
+            for item in transaction["files"]:
+                if item["action"] != "created":
+                    self.assertEqual(outcomes[item["path"]], "preserved_external")
+                    retained = review_root / item["path"]
+                    self.assertTrue(retained.is_file())
+                    self.assertEqual(hashlib.sha256(retained.read_bytes()).hexdigest(), item["sha256"])
+            self.assertEqual((review_root / same_files[0]["path"]).read_bytes(), preexisting_bytes)
+
+            invocations_after_rollback = fake_log.read_bytes()
+            status_code, status = self.invoke("status", request_path)
+            self.assertEqual((status_code, status["status"]), (0, "complete"), status)
+            resume_code, resumed = self.invoke("resume", request_path)
+            self.assertEqual((resume_code, resumed["status"]), (0, "complete"), resumed)
+            for response in (status, resumed):
+                by_node = {node["node_id"]: node for node in response["nodes"]}
+                self.assertEqual({node_id: node["output_paths"] for node_id, node in by_node.items()},
+                                 submitted_paths)
+                self.assertEqual({node_id: node["attempt"] for node_id, node in by_node.items()},
+                                 submitted_attempts)
+                self.assertEqual({node_id: {name: Path(path).read_bytes()
+                                            for name, path in node["output_paths"].items()}
+                                  for node_id, node in by_node.items()}, submitted_bytes)
+            self.assertEqual(fake_log.read_bytes(), invocations_after_rollback)
