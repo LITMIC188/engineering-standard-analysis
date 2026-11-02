@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/review_impact_request.schema.json",
+  "title": "Review impact comparison request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "manifest_path", "stage_id", "old_bundle_stage_manifest_path", "new_bundle_stage_manifest_path", "old_package_id", "new_package_id", "review_stage_manifest_path", "identity_mapping_path", "dependency_map_path", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "manifest_path": {"type": "string", "minLength": 1},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "old_bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "new_bundle_stage_manifest_path": {"type": "string", "minLength": 1},
+    "old_package_id": {"type": "string", "minLength": 1},
+    "new_package_id": {"type": "string", "minLength": 1},
+    "review_stage_manifest_path": {"type": "string", "minLength": 1},
+    "identity_mapping_path": {"type": "string", "minLength": 1},
+    "dependency_map_path": {"type": "string", "minLength": 1},
+    "allow_controlled_test": {"type": "boolean"}
+  }
+}

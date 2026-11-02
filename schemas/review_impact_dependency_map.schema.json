@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review impact explicit item dependency map",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "complete", "dependencies"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "complete": {"type": "boolean"},
+    "dependencies": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["upstream_item_id", "downstream_item_id"], "properties": {"upstream_item_id": {"type": "string", "minLength": 1}, "downstream_item_id": {"type": "string", "minLength": 1}}}}
+  }
+}

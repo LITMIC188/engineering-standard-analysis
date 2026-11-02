@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Review impact stable item identity map",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "mappings"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "mappings": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["old_item_id", "new_item_id"], "properties": {"old_item_id": {"type": "string", "minLength": 1}, "new_item_id": {"type": "string", "minLength": 1}}}}
+  }
+}
