@@ -18,6 +18,70 @@ CLI = ROOT / "scripts" / "workflow.py"
 
 
 class WorkflowIntegrationCliTests(unittest.TestCase):
+    def test_duplicate_submission_in_new_run_keeps_original_stage_and_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esa-wf-package-replay-") as temporary:
+            root = Path(temporary).resolve()
+            prepared = prepare_package_submission(root)
+            manifest = prepared["manifest"]
+            original_stage_id = prepared["request"]["stage_id"]
+            replay_stage_id = "workflow-package-submit-replay"
+
+            def make_request(run_id: str, stage_id: str) -> Path:
+                package_request = {**prepared["request"], "stage_id": stage_id}
+                request_path = root / f"{run_id}-request.json"
+                request_path.write_text(json.dumps({"schema_version": "1.0", "run_id": run_id,
+                    "job_root": str(manifest.parent.parent), "manifest_path": str(manifest),
+                    "policy_path": str(prepared["policy"]), "cache_mode": "off", "nodes": [
+                        {"node_id": "submit", "command_kind": "package_review_submit", "depends_on": [],
+                         "request": package_request, "input_refs": []}]}), encoding="utf-8")
+                return request_path
+
+            original_request = make_request("package-review-origin-001", original_stage_id)
+            code, planned = self.invoke("plan", original_request)
+            self.assertEqual((code, planned["status"]), (0, "complete"), planned)
+            code, original = self.invoke("run", original_request)
+            self.assertEqual((code, original["status"]), (0, "complete"), original)
+            original_node = original["nodes"][0]
+            self.assertEqual(original_node["status"], "complete", original_node)
+            self.assertEqual(original_node["attempt"], 1)
+            origin_paths = dict(original_node["output_paths"])
+            origin_bytes = {name: Path(path).read_bytes() for name, path in origin_paths.items()}
+            submission = json.loads(origin_bytes["submission.json"])
+            ledger = json.loads(origin_bytes["ledger.json"])
+            origin_stage = json.loads(origin_bytes["stage-manifest.json"])
+            self.assertEqual(origin_stage["stage_id"], original_stage_id)
+            self.assertEqual(ledger["events"], [submission])
+
+            replay_request = make_request("package-review-replay-001", replay_stage_id)
+            code, planned = self.invoke("plan", replay_request)
+            self.assertEqual((code, planned["status"]), (0, "complete"), planned)
+            code, replayed = self.invoke("run", replay_request)
+            self.assertEqual((code, replayed["status"]), (0, "complete"), replayed)
+            replay_node = replayed["nodes"][0]
+            self.assertEqual(replay_node["status"], "complete", replay_node)
+            self.assertEqual(replay_node["attempt"], 1)
+            self.assertEqual(replay_node["output_paths"], origin_paths)
+            self.assertFalse((manifest.parent / "workflow-stages" / replay_stage_id).exists())
+
+            replay_bytes = {name: Path(path).read_bytes() for name, path in replay_node["output_paths"].items()}
+            self.assertEqual(replay_bytes, origin_bytes)
+            replay_submission = json.loads(replay_bytes["submission.json"])
+            replay_ledger = json.loads(replay_bytes["ledger.json"])
+            self.assertEqual(replay_submission, submission)
+            self.assertEqual(replay_submission["submission_id"], prepared["decision"]["submission_id"])
+            for field in ("reviewer_id", "submitted_at", "approval_evidence"):
+                self.assertEqual(replay_submission[field], prepared["decision"][field])
+            self.assertTrue(replay_submission["test_only"])
+            self.assertEqual(replay_ledger["events"], [submission])
+            for command in ("status", "resume"):
+                code, current = self.invoke(command, replay_request)
+                self.assertEqual((code, current["status"]), (0, "complete"), current)
+                current_node = current["nodes"][0]
+                self.assertEqual(current_node["attempt"], 1)
+                self.assertEqual(current_node["output_paths"], origin_paths)
+                self.assertEqual({name: Path(path).read_bytes()
+                                  for name, path in current_node["output_paths"].items()}, origin_bytes)
+
     def test_workflow_submits_package_once_and_status_preserves_original_evidence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="esa-wf-package-") as temporary:
             root = Path(temporary).resolve()

@@ -704,6 +704,10 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
         _replay_fixed_request(kind, node_record)
         path = _output_paths({**node, "request": request}, manifest_path)["activity-report.json"]
         return {"activity-report.json": hash_file(path)}
+    if family in {"package_review_submit", "package_review_status"}:
+        actual_paths = _package_review_completed_paths(
+            kind, request, node_record, manifest_path)
+        return {name: hash_file(path) for name, path in actual_paths.items()}
     stage_id = request.get("stage_id")
     if not isinstance(stage_id, str):
         return {}
@@ -741,12 +745,6 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
                 raise WorkflowFailure(error.code, str(error)) from error
         elif family == "review_vault_rollback":
             _validate_review_vault_rollback_snapshot(request, node_record, manifest_path, typed)
-        elif family in {"package_review_submit", "package_review_status"}:
-            from package_review import load_package_review_stage
-            loaded = load_package_review_stage(stage_manifest, allow_controlled_test=allow_controlled)
-            if (loaded["stage"]["manifest"]["request_sha256"] != _sha(canonical_json(request))
-                    or loaded["stage"]["job"]["manifest_path"] != manifest_path):
-                raise WorkflowFailure("package_review_request_binding_mismatch")
         elif family == "task_import":
             from workflow_task import load_translation_stage
             load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)
@@ -776,6 +774,77 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
             _replay_fixed_request(kind, node_record)
         return {name: hash_file(path) for name, path in typed["output_paths"].items()} | {"stage-manifest.json": hash_file(stage_manifest)}
     return {}
+
+
+def _package_review_completed_paths(kind: str, request: dict[str, Any], node_record: dict[str, Any],
+                                   manifest_path: Path, output_files: Any = None) -> dict[str, Path]:
+    """Resolve and validate package-review outputs from their actual typed origin stage."""
+    recorded_paths = node_record.get("output_paths")
+    if output_files is not None:
+        if (not isinstance(output_files, list) or len(output_files) != 3
+                or any(not isinstance(value, str) for value in output_files)):
+            raise WorkflowFailure("package_review_output_paths_invalid")
+        resolved = [resolve_local_path(value, require_exists=True) for value in output_files]
+        names = [path.name for path in resolved]
+        if len(set(names)) != len(names) or set(names) != {
+                "submission.json", "ledger.json", "stage-manifest.json"}:
+            raise WorkflowFailure("package_review_output_paths_invalid")
+        recorded_paths = dict(zip(names, resolved))
+    if (not isinstance(recorded_paths, dict)
+            or set(recorded_paths) != {"submission.json", "ledger.json", "stage-manifest.json"}
+            or any(not isinstance(value, str | Path) for value in recorded_paths.values())):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+    actual_paths = {name: resolve_local_path(str(value), require_exists=True)
+                    for name, value in recorded_paths.items()}
+    stage_manifest = actual_paths["stage-manifest.json"]
+    job_root = manifest_path.parent.parent.resolve()
+    stage_root = (manifest_path.parent / "workflow-stages").resolve()
+    if (stage_manifest.name != "stage-manifest.json"
+            or stage_manifest.parent.parent != stage_root
+            or not is_within(stage_manifest, job_root)):
+        raise WorkflowFailure("package_review_stage_outside_job")
+    expected_names = {"stage-manifest.json", "submission.json", "ledger.json"}
+    if any(path.parent != stage_manifest.parent for path in actual_paths.values()):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+
+    from package_review import load_package_review_stage
+
+    allow_controlled = bool(request.get("allow_controlled_test", False))
+    try:
+        typed = validate_workflow_stage(stage_manifest, expected_stage_type="package_review_submit",
+                                        required_outputs={"submission.json", "ledger.json"},
+                                        allow_controlled_test=allow_controlled)
+        loaded = load_package_review_stage(stage_manifest, allow_controlled_test=allow_controlled)
+    except WorkflowError as error:
+        raise WorkflowFailure(error.code, str(error)) from error
+    expected_paths = {name: path.resolve() for name, path in typed["output_paths"].items()}
+    expected_paths["stage-manifest.json"] = stage_manifest
+    if (not loaded["current"] or set(expected_paths) != expected_names or actual_paths != expected_paths
+            or loaded["stage"]["job"]["manifest_path"] != manifest_path):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+
+    origin_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                     for item in typed["manifest"]["inputs"]}
+    origin_request_path = origin_inputs.get("request")
+    if origin_request_path is None:
+        raise WorkflowFailure("package_review_origin_request_invalid")
+    origin_request = load_workflow_request(origin_request_path, "package_review_request")
+    origin_digest = _sha(canonical_json(origin_request))
+    if (typed["manifest"].get("request_sha256") != origin_digest
+            or origin_request.get("stage_id") != typed["manifest"].get("stage_id")):
+        raise WorkflowFailure("package_review_origin_request_invalid")
+    current_digest = _sha(canonical_json(request))
+    if origin_digest != current_digest:
+        if kind != "package_review_submit":
+            raise WorkflowFailure("package_review_request_binding_mismatch")
+        origin_body = dict(origin_request)
+        current_body = dict(request)
+        origin_body.pop("stage_id", None)
+        current_body.pop("stage_id", None)
+        if (origin_request.get("stage_id") == request.get("stage_id")
+                or _sha(canonical_json(origin_body)) != _sha(canonical_json(current_body))):
+            raise WorkflowFailure("package_review_request_binding_mismatch")
+    return actual_paths
 
 
 def _replay_fixed_request(kind: str, node_record: dict[str, Any]) -> None:
@@ -842,6 +911,12 @@ def _verify_completed(node: dict[str, Any], record: dict[str, Any], manifest_pat
         typed = validate_stage(stage_manifest, expected_stage_type=SOURCE_STAGE_TYPES[node["command_kind"]])
         expected_paths = {name: str(path.resolve()) for name, path in typed["output_paths"].items()}
         expected_paths["stage-manifest.json"] = str(stage_manifest.resolve())
+        if record["output_paths"] != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] in {"package_review_submit", "package_review_status"}:
+        actual_paths = _package_review_completed_paths(
+            node["command_kind"], request, record, manifest_path)
+        expected_paths = {name: str(path.resolve()) for name, path in actual_paths.items()}
         if record["output_paths"] != expected_paths:
             raise WorkflowFailure("completed_output_path_changed")
     elif node["command_kind"] in STAGE_TYPES and isinstance(record.get("output_paths"), dict):
@@ -1039,12 +1114,17 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
         try:
             if adapter[3] in {"quality_status", "quality_record", "activity_record"}:
                 _atomic_write(node_dir / "response.json", canonical_json(child))
-            hashes = _node_output_hashes({**node, "request": bound}, node_record, manifest_path)
-            paths = _output_paths({**node, "request": bound}, manifest_path)
+            if adapter[3] in {"package_review_submit", "package_review_status"}:
+                actual_paths = _package_review_completed_paths(
+                    kind, bound, node_record, manifest_path, child.get("output_files"))
+                hashes = {name: hash_file(path) for name, path in actual_paths.items()}
+            else:
+                hashes = _node_output_hashes({**node, "request": bound}, node_record, manifest_path)
+                paths = _output_paths({**node, "request": bound}, manifest_path)
+                actual_paths = {}
             if adapter[3] == "registration":
                 actual_paths = {name: path for name, path in paths.items() if path.is_file()}
-            else:
-                actual_paths = {}
+            elif adapter[3] not in {"package_review_submit", "package_review_status"}:
                 if adapter[3] == "quality_status":
                     actual_paths = {"response.json": node_dir / "response.json"}
                 elif adapter[3] == "quality_record":
