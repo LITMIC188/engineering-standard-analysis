@@ -7,7 +7,7 @@ import copy
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
 import sys
@@ -21,11 +21,13 @@ from job_contract import (
     is_link_or_reparse,
     is_within,
     load_json,
+    paths_overlap,
     resolve_local_path,
     validate_job_manifest,
     validate_policy,
 )
-from workflow_contract import WorkflowError, load_workflow_request, validate_workflow_stage
+from workflow_contract import (WorkflowError, load_workflow_request, validate_workflow_document,
+                               validate_workflow_stage)
 
 
 EXIT = {"complete": 0, "pending": 0, "waiting_model": 2, "waiting_human": 2,
@@ -58,13 +60,19 @@ ADAPTERS: dict[str, tuple[str, str | None, str, str]] = {
     "goldset_evaluate": ("goldset.py", "evaluate", "goldset_evaluate_request", "goldset_evaluate"),
     "quality_record": ("quality_control.py", "record", "quality_control_record_request", "quality_record"),
     "quality_status": ("quality_control.py", "status", "quality_control_status_request", "quality_status"),
+    "review_vault_plan": ("review_vault.py", "plan", "review_vault_request", "review_vault_plan"),
+    "review_vault_apply": ("review_vault.py", "apply", "review_vault_request", "review_vault_apply"),
+    "review_vault_verify": ("review_vault.py", "verify", "review_vault_request", "review_vault_verify"),
+    "review_vault_rollback": ("review_vault.py", "rollback", "review_vault_request", "review_vault_rollback"),
+    "package_review_submit": ("package_review.py", "submit", "package_review_request", "package_review_submit"),
+    "package_review_status": ("package_review.py", "status", "package_review_request", "package_review_status"),
+    "workflow_cache_inspect": ("workflow_cache.py", "inspect", "workflow_request", "workflow_cache_inspect"),
+    "quality_recheck": ("quality_control.py", "recheck", "quality_control_recheck_request", "quality_recheck"),
+    "quality_resume": ("quality_control.py", "resume", "quality_control_resume_request", "quality_resume"),
+    "review_impact_compare": ("review_impact.py", "compare", "review_impact_request", "review_impact_compare"),
     "activity_record": ("activity.py", "record", "workflow_activity_record_request", "activity_record"),
 }
-UNAVAILABLE = {
-    "quality_recheck", "quality_resume", "review_vault_plan",
-    "review_vault_apply", "review_vault_verify", "review_vault_rollback", "package_review_submit",
-    "package_review_status", "workflow_cache_inspect", "review_impact_compare",
-}
+UNAVAILABLE: set[str] = set()
 
 STAGE_TYPES = {
     "task_export": "task_export", "task_import": "task_import",
@@ -73,6 +81,11 @@ STAGE_TYPES = {
     "sampling": "sampling", "reference": "reference_check", "audit_bundle": "audit_bundle",
     "historical": "historical_import",
     "goldset_export": "goldset_export", "goldset_freeze": "goldset_freeze", "goldset_evaluate": "goldset_evaluate",
+    "review_vault_plan": "review_vault_plan", "review_vault_apply": "review_vault_apply",
+    "review_vault_verify": "review_vault_verify", "review_vault_rollback": "review_vault_rollback",
+    "package_review_submit": "package_review_submit", "package_review_status": "package_review_submit",
+    "quality_recheck": "quality_recheck",
+    "review_impact_compare": "review_impact_compare",
 }
 SOURCE_STAGE_TYPES = {"source_text": "source_text", "source_ocr": "source_ocr", "source_review": "source_review",
                       "source_advance": "source_advance"}
@@ -86,6 +99,248 @@ class WorkflowFailure(Exception):
 
 def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _validate_review_vault_plan_snapshot(request: dict[str, Any], node_record: dict[str, Any],
+                                         manifest_path: Path, typed: dict[str, Any]) -> None:
+    """Validate the immutable plan snapshot against its current typed inputs.
+
+    A plan records the Vault's state when planning ran. Its create/same actions
+    are historical evidence, so later apply writes do not invalidate that plan.
+    Current bundle and policy identity remain live validation requirements.
+    """
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    if not request_path.is_file() or _sha(canonical_json(load_json(request_path))) != node_record.get("request_sha256"):
+        raise WorkflowFailure("completed_request_changed")
+    if (typed["manifest"].get("stage_id") != request.get("stage_id")
+            or typed["manifest"].get("request_sha256") != _sha(canonical_json(request))):
+        raise WorkflowFailure("review_vault_plan_request_mismatch")
+    if request.get("allow_write") is not False or type(request.get("allow_controlled_test")) is not bool:
+        raise WorkflowFailure("review_vault_plan_authorization_mismatch")
+
+    from audit_bundle import load_bundle_stage
+
+    bundle_path = resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True)
+    bundle = load_bundle_stage(bundle_path, allow_controlled_test=request["allow_controlled_test"])
+    job_info = validate_job_manifest(manifest_path)
+    job_manifest = job_info["manifest"]
+    if request["allow_controlled_test"] and bundle["input_kind"] != "synthetic":
+        raise WorkflowFailure("controlled_test_forbidden")
+    if (resolve_local_path(request["manifest_path"], require_exists=True) != manifest_path
+            or bundle["stage"]["job"]["manifest_path"] != manifest_path
+            or resolve_local_path(request["policy_path"], require_exists=True)
+            != resolve_local_path(job_manifest["policy_path"], require_exists=True)):
+        raise WorkflowFailure("review_vault_plan_input_identity_mismatch")
+
+    expected_inputs = {
+        "request": request_path,
+        "job_manifest": manifest_path,
+        "bundle_stage_manifest": bundle_path,
+        "job_policy": resolve_local_path(request["policy_path"], require_exists=True),
+    }
+    actual_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                     for item in typed["manifest"]["inputs"]}
+    if actual_inputs != expected_inputs:
+        raise WorkflowFailure("review_vault_plan_inputs_mismatch")
+    if set(typed["output_paths"]) != {"plan-report.json"}:
+        raise WorkflowFailure("review_vault_plan_outputs_mismatch")
+
+    policy = load_json(resolve_local_path(request["policy_path"], require_exists=True))
+    roots = validate_policy(policy)
+    review_root = resolve_local_path(request["review_vault_root"], require_exists=True)
+    if (not review_root.is_dir()
+            or not any(os.path.normcase(str(review_root)) == os.path.normcase(str(root))
+                       for root in roots["review_vault_roots"])):
+        raise WorkflowFailure("review_root_not_allowed")
+    source_dir = resolve_local_path(job_manifest["source_pdf"], require_exists=True).parent
+    if paths_overlap(review_root, source_dir):
+        raise WorkflowFailure("review_root_overlap")
+
+    raw_scope = request.get("target_scope")
+    scope = PurePosixPath(raw_scope) if isinstance(raw_scope, str) else PurePosixPath(".")
+    windows_scope = PureWindowsPath(raw_scope) if isinstance(raw_scope, str) else PureWindowsPath(".")
+    if (not isinstance(raw_scope, str) or not raw_scope or "\\" in raw_scope or ":" in raw_scope
+            or scope.is_absolute() or windows_scope.is_absolute() or windows_scope.drive
+            or any(part in {"", ".", ".."} for part in scope.parts)
+            or any(part.endswith((".", " ")) or part.split(".", 1)[0].upper()
+                   in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                       *(f"LPT{i}" for i in range(1, 10))} for part in scope.parts)):
+        raise WorkflowFailure("unsafe_review_vault_scope")
+    target_dir = resolve_local_path(str(review_root.joinpath(*scope.parts)))
+    if not is_within(target_dir, review_root):
+        raise WorkflowFailure("path_outside_review_root")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise WorkflowFailure("target_scope_conflict")
+
+    report_path = typed["output_paths"].get("plan-report.json")
+    if report_path is None:
+        raise WorkflowFailure("typed_output_missing")
+    report = load_json(report_path)
+    validate_workflow_document(report, "review_vault_report")
+    expected_test_only = bool(bundle["test_only"] or request["allow_controlled_test"])
+    if (type(request.get("allow_controlled_test")) is not bool
+            or type(report.get("test_only")) is not bool
+            or report.get("command") != "plan" or report.get("status") != "complete"
+            or report.get("code") != "plan_ready"
+            or report.get("job_id") != job_manifest["job_id"]
+            or report.get("stage_id") != request["stage_id"]
+            or report.get("review_vault_root") != str(review_root)
+            or report.get("target_scope") != scope.as_posix()
+            or report.get("bundle_stage_manifest_path") != str(bundle_path)
+            or report.get("test_only") is not expected_test_only
+            or report.get("user_materials") != []):
+        raise WorkflowFailure("review_vault_plan_report_mismatch")
+
+    expected_files: dict[str, tuple[str, str]] = {}
+    casefolded_destinations: set[str] = set()
+    for source_relative, source_path in bundle["files"].items():
+        if not source_relative.startswith("staging/"):
+            continue
+        staging_relative = PurePosixPath(source_relative[len("staging/"):])
+        if (staging_relative.is_absolute() or not staging_relative.parts
+                or any(part in {"", ".", ".."} for part in staging_relative.parts)):
+            raise WorkflowFailure("unsafe_bundle_file")
+        destination = (scope / staging_relative).as_posix()
+        if destination.casefold() in casefolded_destinations:
+            raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+        casefolded_destinations.add(destination.casefold())
+        resolved_source = resolve_local_path(str(source_path), require_exists=True)
+        expected_files[destination] = (str(resolved_source), hash_file(resolved_source))
+    if not expected_files:
+        raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+    rows = report["files"]
+    reported_paths = [row["path"] for row in rows]
+    if len(reported_paths) != len(set(reported_paths)) or set(reported_paths) != set(expected_files):
+        raise WorkflowFailure("review_vault_plan_file_set_mismatch")
+    for row in rows:
+        source, digest = expected_files[row["path"]]
+        action = row["action"]
+        before = row["before_sha256"]
+        if (row["source_path"] != source or row["sha256"] != digest
+                or action not in {"create", "same"}
+                or (action == "create" and before is not None)
+                or (action == "same" and before != digest)):
+            raise WorkflowFailure("review_vault_plan_file_snapshot_mismatch")
+
+
+def _validate_review_vault_rollback_snapshot(request: dict[str, Any], node_record: dict[str, Any],
+                                             manifest_path: Path, typed: dict[str, Any]) -> None:
+    """Validate rollback outputs without invoking the mutating rollback CLI again."""
+    if set(typed["output_paths"]) != {"rollback-report.json"}:
+        raise WorkflowFailure("review_vault_rollback_outputs_mismatch")
+    report = load_json(typed["output_paths"]["rollback-report.json"])
+    validate_workflow_document(report, "review_vault_report")
+    if (type(report.get("test_only")) is not bool
+            or report.get("command") != "rollback" or report.get("status") != "complete"
+            or report.get("code") != "rollback_complete" or report.get("user_materials") != []
+            or report.get("next_steps") != []):
+        raise WorkflowFailure("review_vault_rollback_report_invalid")
+
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    saved_request = load_workflow_request(request_path, "review_vault_request")
+    if (_sha(canonical_json(saved_request)) != node_record.get("request_sha256")
+            or saved_request != request):
+        raise WorkflowFailure("completed_request_changed")
+    if (typed["manifest"].get("stage_id") != request.get("stage_id")
+            or typed["manifest"].get("request_sha256") != _sha(canonical_json(request))
+            or request.get("allow_write") is not True
+            or type(request.get("allow_controlled_test")) is not bool):
+        raise WorkflowFailure("review_vault_rollback_request_mismatch")
+
+    transaction_stage_path = resolve_local_path(request["transaction_stage_manifest_path"], require_exists=True)
+    import review_vault
+
+    try:
+        loaded = review_vault.load_review_vault_transaction(
+            transaction_stage_path, allow_controlled_test=request["allow_controlled_test"])
+    except review_vault.ReviewVaultError as error:
+        raise WorkflowFailure(error.code, str(error)) from error
+    transaction = loaded["transaction"]
+    apply_stage = loaded["stage"]["manifest"]
+    apply_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                    for item in apply_stage["inputs"]}
+    apply_request_path = apply_inputs.get("request")
+    if apply_request_path is None:
+        raise WorkflowFailure("review_vault_rollback_transaction_request_missing")
+    apply_request = load_workflow_request(apply_request_path, "review_vault_request")
+
+    request_path_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                           for item in typed["manifest"]["inputs"]}
+    expected_inputs = {
+        "request": request_path,
+        "job_manifest": manifest_path,
+        "bundle_stage_manifest": resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True),
+        "job_policy": resolve_local_path(request["policy_path"], require_exists=True),
+        "transaction_manifest": loaded["transaction_path"],
+    }
+    if request_path_inputs != expected_inputs:
+        raise WorkflowFailure("review_vault_rollback_inputs_mismatch")
+
+    if (apply_stage.get("stage_type") != "review_vault_apply"
+            or apply_request.get("allow_write") is not True
+            or apply_stage.get("job_id") != typed["manifest"].get("job_id")):
+        raise WorkflowFailure("review_vault_rollback_transaction_request_mismatch")
+    if (resolve_local_path(request["manifest_path"], require_exists=True)
+            != loaded["stage"]["job"]["manifest_path"]
+            or resolve_local_path(request["bundle_stage_manifest_path"], require_exists=True)
+            != resolve_local_path(transaction["bundle_stage_manifest_path"], require_exists=True)
+            or resolve_local_path(request["policy_path"], require_exists=True)
+            != resolve_local_path(apply_request["policy_path"], require_exists=True)
+            or resolve_local_path(request["review_vault_root"], require_exists=True)
+            != resolve_local_path(transaction["review_vault_root"], require_exists=True)
+            or request.get("target_scope") != transaction.get("target_scope")):
+        raise WorkflowFailure("review_vault_rollback_transaction_request_mismatch")
+
+    raw_scope = request.get("target_scope")
+    scope = PurePosixPath(raw_scope) if isinstance(raw_scope, str) else PurePosixPath(".")
+    windows_scope = PureWindowsPath(raw_scope) if isinstance(raw_scope, str) else PureWindowsPath(".")
+    if (not isinstance(raw_scope, str) or not raw_scope or "\\" in raw_scope or ":" in raw_scope
+            or scope.is_absolute() or windows_scope.is_absolute() or windows_scope.drive
+            or any(part in {"", ".", ".."} for part in scope.parts)
+            or transaction.get("target_scope") != scope.as_posix()
+            or transaction.get("test_only") is not report.get("test_only")
+            or report.get("job_id") != typed["manifest"].get("job_id")
+            or report.get("stage_id") != request.get("stage_id")
+            or report.get("review_vault_root") != transaction.get("review_vault_root")
+            or report.get("target_scope") != transaction.get("target_scope")
+            or report.get("bundle_stage_manifest_path") != transaction.get("bundle_stage_manifest_path")
+            or report.get("transaction_id") != transaction.get("transaction_id")
+            or resolve_local_path(report.get("transaction_stage_manifest_path", ""), require_exists=True)
+            != transaction_stage_path):
+        raise WorkflowFailure("review_vault_rollback_identity_mismatch")
+
+    review_root = resolve_local_path(transaction["review_vault_root"], require_exists=True)
+    transaction_files = transaction["files"]
+    report_files = report["files"]
+    transaction_by_path = {item["path"]: item for item in transaction_files}
+    report_by_path = {item["path"]: item for item in report_files}
+    if (len(transaction_by_path) != len(transaction_files)
+            or len(report_by_path) != len(report_files)
+            or set(report_by_path) != set(transaction_by_path)):
+        raise WorkflowFailure("review_vault_rollback_file_set_mismatch")
+    for relative_path, item in transaction_by_path.items():
+        relative = PurePosixPath(relative_path)
+        windows_relative = PureWindowsPath(relative_path)
+        if (not relative.parts or relative.is_absolute() or windows_relative.is_absolute()
+                or windows_relative.drive or "\\" in relative_path or ":" in relative_path
+                or any(part in {"", ".", ".."} for part in relative.parts)
+                or not relative.is_relative_to(scope)):
+            raise WorkflowFailure("unsafe_review_vault_transaction_path")
+        target = resolve_local_path(str(review_root.joinpath(*relative.parts)))
+        if not is_within(target, review_root):
+            raise WorkflowFailure("path_outside_review_root")
+        outcome = report_by_path[relative_path]
+        if any(outcome[field] != item[field] for field in ("path", "source_path", "sha256", "before_sha256")):
+            raise WorkflowFailure("review_vault_rollback_file_identity_mismatch")
+        if item["action"] == "created":
+            if outcome["action"] != "removed" or target.exists():
+                raise WorkflowFailure("review_vault_rollback_created_file_remains")
+        elif item["action"] == "same":
+            if (outcome["action"] != "preserved_external" or not target.is_file()
+                    or hash_file(target) != item["sha256"]):
+                raise WorkflowFailure("review_vault_rollback_preserved_file_changed")
+        else:
+            raise WorkflowFailure("review_vault_rollback_transaction_action_invalid")
 
 
 def _self_hash(value: dict[str, Any]) -> str:
@@ -207,6 +462,10 @@ def _output_paths(node: dict[str, Any], manifest_path: Path) -> dict[str, Path]:
         event_id = _safe_component(node["request"].get("event_id", ""), "event_id")
         event_dir = manifest_path.parent / "control-events" / event_id
         return {"event.json": event_dir / "event.json", "manifest.json": event_dir / "manifest.json"}
+    if kind == "quality_resume":
+        event_id = _safe_component(node["request"].get("stage_id", ""), "stage_id")
+        event_dir = manifest_path.parent / "control-events" / event_id
+        return {"event.json": event_dir / "event.json", "manifest.json": event_dir / "manifest.json"}
     if kind == "activity_report":
         target = resolve_local_path(node["request"]["output_path"])
         if not is_within(target, manifest_path.parent.parent):
@@ -278,7 +537,7 @@ def _bind_request(node: dict[str, Any], outputs: dict[str, dict[str, str]], requ
             if supplied != manifest_path:
                 raise WorkflowFailure("manifest_path_mismatch")
         value["manifest_path"] = str(manifest_path)
-    if attempt > 1 and isinstance(value.get("stage_id"), str):
+    if attempt > 1 and node["command_kind"] != "quality_resume" and isinstance(value.get("stage_id"), str):
         base = value["stage_id"][: max(1, 72 - len(str(attempt)))]
         value["stage_id"] = f"{base}-r{attempt}"
     return value
@@ -308,6 +567,13 @@ def _validate_plan_inputs(request: dict[str, Any], order: list[dict[str, Any]], 
             if node_request.get("job_root") != str(job_root) or Path(node_request.get("policy_path", "")) != Path(request["policy_path"]):
                 raise WorkflowFailure("registration_scope_mismatch")
         else:
+            if kind == "quality_resume":
+                if node.get("input_refs"):
+                    raise WorkflowFailure("quality_resume_input_refs_forbidden")
+                _validate_quality_resume_template(node_request)
+                predicted[node["node_id"]] = {name: str(path) for name, path in _output_paths(
+                    {**node, "request": node_request}, manifest_path).items()}
+                continue
             if kind == "activity_report":
                 report = _bind_request(node, predicted, node_map, manifest_path)
                 _schema(report, adapter[2])
@@ -321,6 +587,10 @@ def _validate_plan_inputs(request: dict[str, Any], order: list[dict[str, Any]], 
                 if not is_within(target, job_root):
                     raise WorkflowFailure("unsafe_activity_report_target")
                 predicted[node["node_id"]] = {"activity-report.json": str(target)}
+                continue
+            if kind == "workflow_cache_inspect":
+                _validate_cache_inspect_request(node_request, manifest_path)
+                predicted[node["node_id"]] = {}
                 continue
             if node_request.get("manifest_path") != str(manifest_path):
                 raise WorkflowFailure("registration_reference_required")
@@ -355,7 +625,7 @@ def _new_run_record(request: dict[str, Any], plan_hash: str, request_hash: str) 
         "request_sha256": request_hash, "cache_mode": request["cache_mode"], "status": "pending", "nodes": [
             {"node_id": node["node_id"], "command_kind": node["command_kind"], "status": "pending", "attempt": 0,
              "request_sha256": _sha(canonical_json(node["request"])), "request_path": None,
-             "output_paths": {}, "output_sha256": {},
+             "output_paths": {}, "output_sha256": {}, "external_inputs": {},
              "exit_code": None, "code": None, "cache_status": "not_cacheable", "cache_key": None,
              "cache_request_path": None, "reused_from": None, "original_elapsed_ms": None,
              "lookup_elapsed_ms": 0, "adapter_elapsed_ms": 0}
@@ -429,6 +699,47 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
             "preflight-report.json": manifest_path.parent / "preflight-report.json",
         }.items()}
     request = node.get("request", {})
+    if family == "workflow_cache_inspect":
+        response_path = _cache_inspect_response_path(node_record)
+        cache_snapshot = _replay_cache_inspect(node_record, manifest_path)
+        if response_path.read_bytes() != cache_snapshot:
+            raise WorkflowFailure("completed_output_changed")
+        return {"response.json": hash_file(response_path)}
+    if family == "quality_resume":
+        template = node.get("request", {})
+        paths = _validate_quality_resume_completed(request, node_record, template, manifest_path)
+        return {name: hash_file(path) for name, path in paths.items()}
+    if family == "review_impact_compare":
+        from review_impact import load_review_impact_stage
+        stage_manifest = manifest_path.parent / "workflow-stages" / _safe_component(
+            request["stage_id"], "stage_id") / "stage-manifest.json"
+        typed = load_review_impact_stage(
+            stage_manifest, allow_controlled_test=bool(request.get("allow_controlled_test", False)))
+        registration = validate_job_manifest(manifest_path)["manifest"]
+        stage = typed["stage"]
+        if (stage["manifest"].get("request_sha256") != _sha(canonical_json(request))
+                or stage["manifest"].get("job_id") != registration["job_id"]
+                or Path(stage["job"]["manifest_path"]).resolve() != manifest_path.resolve()):
+            raise WorkflowFailure("review_impact_workflow_binding_mismatch")
+        paths = dict(typed["stage"]["output_paths"])
+        paths["stage-manifest.json"] = stage_manifest
+        return {name: hash_file(path) for name, path in paths.items()}
+    if family == "quality_recheck":
+        typed, report = _validate_quality_recheck_stage(request, node_record, manifest_path)
+        expected_state = "waiting_model" if report["status"] == "waiting_model" else "waiting_human"
+        valid_states = {expected_state}
+        if expected_state == "waiting_model":
+            valid_states.add("complete")
+        elif _matching_quality_resolution(request, typed, report, manifest_path) is not None:
+            valid_states.add("complete")
+        if (node_record.get("status") not in valid_states
+                or (node_record.get("status") == "complete"
+                    and node_record.get("code") not in {"model_result_imported", "quality_resolution_matched"})):
+            raise WorkflowFailure("quality_recheck_wait_state_mismatch")
+        paths = dict(typed["output_paths"])
+        stage_manifest = manifest_path.parent / "workflow-stages" / request["stage_id"] / "stage-manifest.json"
+        paths["stage-manifest.json"] = stage_manifest
+        return {name: hash_file(path) for name, path in paths.items()}
     if family == "quality_status":
         from quality_control import resolve_quality_control
         result = resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
@@ -453,6 +764,10 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
         _replay_fixed_request(kind, node_record)
         path = _output_paths({**node, "request": request}, manifest_path)["activity-report.json"]
         return {"activity-report.json": hash_file(path)}
+    if family in {"package_review_submit", "package_review_status"}:
+        actual_paths = _package_review_completed_paths(
+            kind, request, node_record, manifest_path)
+        return {name: hash_file(path) for name, path in actual_paths.items()}
     stage_id = request.get("stage_id")
     if not isinstance(stage_id, str):
         return {}
@@ -471,7 +786,26 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
     if stage_type:
         allow_controlled = bool(request.get("allow_controlled_test", False))
         typed = validate_workflow_stage(stage_manifest, expected_stage_type=stage_type, allow_controlled_test=allow_controlled)
-        if family == "task_import":
+        if family == "review_vault_plan":
+            # Keep the original create/same actions as immutable planning-time evidence.
+            _validate_review_vault_plan_snapshot(request, node_record, manifest_path, typed)
+        elif family == "review_vault_apply":
+            import review_vault
+            try:
+                review_vault.load_review_vault_transaction(
+                    stage_manifest, allow_controlled_test=allow_controlled)
+            except review_vault.ReviewVaultError as error:
+                raise WorkflowFailure(error.code, str(error)) from error
+        elif family == "review_vault_verify":
+            import review_vault
+            try:
+                review_vault.load_review_vault_verify_stage(
+                    stage_manifest, allow_controlled_test=allow_controlled)
+            except review_vault.ReviewVaultError as error:
+                raise WorkflowFailure(error.code, str(error)) from error
+        elif family == "review_vault_rollback":
+            _validate_review_vault_rollback_snapshot(request, node_record, manifest_path, typed)
+        elif family == "task_import":
             from workflow_task import load_translation_stage
             load_translation_stage(stage_manifest, allow_controlled_test=allow_controlled)
         elif family == "requirements_import":
@@ -500,6 +834,505 @@ def _node_output_hashes(node: dict[str, Any], node_record: dict[str, Any], manif
             _replay_fixed_request(kind, node_record)
         return {name: hash_file(path) for name, path in typed["output_paths"].items()} | {"stage-manifest.json": hash_file(stage_manifest)}
     return {}
+
+
+def _validate_cache_inspect_request(request: dict[str, Any], manifest_path: Path) -> None:
+    """Require a complete nested workflow request scoped to this registered job and policy."""
+    _schema(request, "workflow_request")
+    if not isinstance(request.get("manifest_path"), str):
+        raise WorkflowFailure("cache_inspect_manifest_required")
+    nested_manifest = resolve_local_path(request["manifest_path"], require_exists=True)
+    if nested_manifest != manifest_path:
+        raise WorkflowFailure("cache_inspect_manifest_mismatch")
+    nested_root, nested_policy, _ = _job_scope(request)
+    registration = validate_job_manifest(manifest_path)["manifest"]
+    registered_policy = resolve_local_path(registration["policy_path"], require_exists=True)
+    if (nested_root != manifest_path.parent.parent or nested_policy != registered_policy):
+        raise WorkflowFailure("cache_inspect_job_scope_mismatch")
+    _dag(request)
+
+
+def _validate_quality_resume_template(request: dict[str, Any]) -> dict[str, Any]:
+    """Validate the workflow-only deferred-events wrapper through the component schema."""
+    materialized = copy.deepcopy(request)
+    if "reviewer_events_path" in materialized:
+        if "reviewer_events" in materialized:
+            raise WorkflowFailure("reviewer_events_path_inline_conflict")
+        raw_path = materialized.pop("reviewer_events_path")
+        if not isinstance(raw_path, str) or not raw_path:
+            raise WorkflowFailure("reviewer_events_path_invalid")
+        event_path = resolve_local_path(raw_path)
+        if is_link_or_reparse(event_path) or (event_path.exists() and not event_path.is_file()):
+            raise WorkflowFailure("reviewer_events_path_invalid")
+        materialized["reviewer_events"] = []
+    _schema(materialized, "quality_control_resume_request")
+    return materialized
+
+
+def _materialize_quality_resume_request(template: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    materialized = _validate_quality_resume_template(template)
+    if "reviewer_events_path" not in template:
+        return materialized, {}
+    event_path = resolve_local_path(template["reviewer_events_path"])
+    if not event_path.exists():
+        return None, {}
+    if is_link_or_reparse(event_path) or not event_path.is_file():
+        raise WorkflowFailure("reviewer_events_path_invalid")
+    try:
+        event_bytes = event_path.read_bytes()
+        from json_io import loads as strict_json_loads
+        events = strict_json_loads(event_bytes.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise WorkflowFailure("reviewer_events_file_invalid") from error
+    if not isinstance(events, list):
+        raise WorkflowFailure("reviewer_events_file_invalid")
+    materialized["reviewer_events"] = events
+    _schema(materialized, "quality_control_resume_request")
+    return materialized, {"reviewer_events": {"path": str(event_path), "sha256": _sha(event_bytes)}}
+
+
+def _quality_recheck_report_and_typed(request: dict[str, Any], manifest_path: Path) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    stage_manifest = resolve_local_path(request["recheck_stage_manifest_path"], require_exists=True)
+    job_stage_root = (manifest_path.parent / "workflow-stages").resolve()
+    if (stage_manifest.name != "stage-manifest.json"
+            or stage_manifest.parent.parent != job_stage_root):
+        raise WorkflowFailure("resume_recheck_stage_path_invalid")
+    typed = validate_workflow_stage(stage_manifest, expected_stage_type="quality_recheck",
+        allow_controlled_test=request["allow_controlled_test"])
+    stage_record = typed["manifest"]
+    report_path = typed["output_paths"].get("recheck-report.json")
+    review_path = typed["output_paths"].get("required-human-review.json")
+    if report_path is None or review_path is None:
+        raise WorkflowFailure("resume_recheck_outputs_missing")
+    report = load_json(report_path)
+    review = load_json(review_path)
+    validate_workflow_document(report, "quality_control_recheck_report")
+    validate_workflow_document(review, "quality_control_required_human_review")
+    request_role = next((item for item in stage_record["inputs"] if item.get("role") == "recheck_request"), None)
+    if request_role is None:
+        raise WorkflowFailure("resume_recheck_request_missing")
+    request_path = resolve_local_path(request_role["path"], require_exists=True)
+    source_request = load_workflow_request(request_path, "quality_control_recheck_request")
+    source_payload = {key: value for key, value in source_request.items() if key != "manifest_path"}
+    if (stage_record.get("stage_id") != source_request.get("stage_id")
+            or stage_manifest.parent.name != source_request.get("stage_id")
+            or stage_record.get("request_sha256") != _sha(canonical_json(source_payload))
+            or stage_record.get("job_id") != validate_job_manifest(manifest_path)["manifest"]["job_id"]
+            or report.get("status") != "awaiting_human_review"):
+        raise WorkflowFailure("resume_recheck_stage_mismatch")
+    return typed, report, request_path
+
+
+def _quality_history_model_pair(source_request: dict[str, Any], typed: dict[str, Any],
+                                manifest_path: Path) -> None:
+    export_path = source_request.get("model_task_stage_manifest_path")
+    if export_path is None:
+        return
+    resolved_export = resolve_local_path(export_path, require_exists=True)
+    expected_export = (manifest_path.parent / "workflow-stages" /
+                       _safe_component(Path(export_path).parent.name, "model_task_stage_id") / "stage-manifest.json").resolve()
+    if resolved_export != expected_export:
+        raise WorkflowFailure("resume_model_export_path_invalid")
+    export_stage = validate_workflow_stage(resolved_export, expected_stage_type="quality_recheck",
+        allow_controlled_test=source_request["allow_controlled_test"])
+    task_path = export_stage["output_paths"].get("recheck-model-task.json")
+    request_role = next((item for item in export_stage["manifest"]["inputs"]
+                         if item.get("role") == "recheck_request"), None)
+    if task_path is None or request_role is None:
+        raise WorkflowFailure("resume_model_export_missing")
+    export_request_path = resolve_local_path(request_role["path"], require_exists=True)
+    export_request = load_workflow_request(export_request_path, "quality_control_recheck_request")
+    export_payload = {key: value for key, value in export_request.items() if key != "manifest_path"}
+    task = load_json(task_path)
+    export_report = load_json(export_stage["output_paths"]["recheck-report.json"])
+    if (export_stage["manifest"].get("request_sha256") != _sha(canonical_json(export_payload))
+            or export_request.get("model_task_id") != task.get("task_id")
+            or export_request.get("expected_model_producer") != task.get("expected_producer")
+            or export_report.get("status") != "waiting_model"
+            or export_stage["manifest"].get("job_id") != typed["manifest"].get("job_id")):
+        raise WorkflowFailure("resume_model_export_mismatch")
+    bound_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                    for item in typed["manifest"]["inputs"]}
+    if (bound_inputs.get("prior_model_task_stage_manifest") != resolved_export
+            or bound_inputs.get("prior_model_task") != task_path.resolve()
+            or "model_result" not in bound_inputs):
+        raise WorkflowFailure("resume_model_import_binding_mismatch")
+
+
+def _validate_quality_resume_completed(request: dict[str, Any], node_record: dict[str, Any],
+                                       template: dict[str, Any], manifest_path: Path) -> dict[str, Path]:
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    materialized = load_workflow_request(request_path, "quality_control_resume_request")
+    if _sha(canonical_json(materialized)) != node_record.get("request_sha256"):
+        raise WorkflowFailure("completed_request_changed")
+    expected_template = copy.deepcopy(template)
+    if "reviewer_events_path" in expected_template:
+        event_path = resolve_local_path(expected_template.pop("reviewer_events_path"), require_exists=True)
+        if is_link_or_reparse(event_path) or not event_path.is_file():
+            raise WorkflowFailure("reviewer_events_path_invalid")
+        try:
+            event_bytes = event_path.read_bytes()
+            from json_io import loads as strict_json_loads
+            events = strict_json_loads(event_bytes.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise WorkflowFailure("reviewer_events_file_invalid") from error
+        binding = {"reviewer_events": {"path": str(event_path), "sha256": _sha(event_bytes)}}
+        if node_record.get("external_inputs") != binding:
+            raise WorkflowFailure("external_input_changed")
+        if not isinstance(events, list):
+            raise WorkflowFailure("reviewer_events_file_invalid")
+        expected_template["reviewer_events"] = events
+    elif node_record.get("external_inputs") not in ({}, None):
+        raise WorkflowFailure("unexpected_external_input")
+    _schema(expected_template, "quality_control_resume_request")
+    if materialized != expected_template or materialized["manifest_path"] != str(manifest_path):
+        raise WorkflowFailure("quality_resume_request_binding_mismatch")
+
+    typed, report, source_request_path = _quality_recheck_report_and_typed(materialized, manifest_path)
+    source_request = load_workflow_request(source_request_path, "quality_control_recheck_request")
+    source_record = typed["manifest"]
+    if (source_request.get("stage_kind") != materialized["stage_kind"]
+            or report.get("stage_kind") != materialized["stage_kind"]
+            or report.get("pause_event_refs") != materialized["pause_event_refs"]
+            or any(report.get("accepted_revision", {}).get(key) != value
+                   for key, value in materialized["accepted_revision"].items())):
+        raise WorkflowFailure("quality_resume_recheck_binding_mismatch")
+    _quality_history_model_pair(source_request, typed, manifest_path)
+
+    from quality_control import resolve_quality_control
+    current = resolve_quality_control(manifest_path, stage_kind=materialized["stage_kind"], purpose="integrity_only")
+    if current["paused"]:
+        raise WorkflowFailure("quality_resume_not_current")
+    matches = [event for event in current["events"]
+               if event.get("event_kind") == "resolution" and event.get("event_id") == materialized["stage_id"]]
+    if len(matches) != 1:
+        raise WorkflowFailure("quality_resolution_event_missing")
+    event = matches[0]
+    recheck_path = resolve_local_path(materialized["recheck_stage_manifest_path"], require_exists=True)
+    if (event.get("_stale_resolution", False) or event.get("request_sha256") != _sha(canonical_json(materialized))
+            or event.get("stage_kind") != materialized["stage_kind"]
+            or event.get("recheck_stage_manifest_path") != str(recheck_path)
+            or event.get("recheck_stage_sha256") != hash_file(recheck_path)
+            or event.get("resolved_pause_refs") != materialized["pause_event_refs"]
+            or event.get("job_id") != validate_job_manifest(manifest_path)["manifest"]["job_id"]):
+        raise WorkflowFailure("quality_resolution_binding_mismatch")
+    accepted = event.get("accepted_revision")
+    if not isinstance(accepted, dict) or any(accepted.get(key) != value for key, value in materialized["accepted_revision"].items()):
+        raise WorkflowFailure("quality_resolution_revision_mismatch")
+
+    # Revalidation goes through the fixed public CLI. Its idempotent response may
+    # list only event.json; the workflow-owned output binding remains both files.
+    script = Path(__file__).resolve().parent / "quality_control.py"
+    replay = subprocess.run([sys.executable, "-X", "utf8", str(script), "resume", "--request", str(request_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", check=False)
+    try:
+        response = json.loads(replay.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("quality_resume_replay_invalid") from error
+    paths = _output_paths({"command_kind": "quality_resume", "request": materialized}, manifest_path)
+    expected_event = paths["event.json"]
+    listed = response.get("output_files")
+    if (replay.returncode != 0 or response.get("status") != "complete"
+            or response.get("code") not in {"resumed", "idempotent_resume"}
+            or not isinstance(listed, list) or not listed
+            or any(resolve_local_path(value, require_exists=True) not in set(paths.values()) for value in listed)
+            or resolve_local_path(listed[0], require_exists=True) != expected_event):
+        raise WorkflowFailure("quality_resume_replay_mismatch")
+    event_doc = load_json(expected_event)
+    event_manifest = load_json(paths["manifest.json"])
+    if (event_doc.get("event_sha256") != event.get("event_sha256")
+            or event_manifest.get("event_id") != materialized["stage_id"]
+            or event_manifest.get("event_sha256") != hash_file(expected_event)):
+        raise WorkflowFailure("quality_resolution_output_mismatch")
+    return paths
+
+
+def _matching_quality_resolution(request: dict[str, Any], typed: dict[str, Any], report: dict[str, Any],
+                                 manifest_path: Path) -> dict[str, Any] | None:
+    from quality_control import resolve_quality_control
+
+    current = resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
+    if current["paused"]:
+        return None
+    stage_manifest = (manifest_path.parent / "workflow-stages" / request["stage_id"] / "stage-manifest.json").resolve()
+    matches = []
+    for event in current["events"]:
+        if (event.get("event_kind") != "resolution" or event.get("stage_kind") != request["stage_kind"]
+                or event.get("_stale_resolution", False)):
+            continue
+        if report.get("status") == "awaiting_human_review":
+            if (event.get("recheck_stage_manifest_path") == str(stage_manifest)
+                    and event.get("recheck_stage_sha256") == hash_file(stage_manifest)):
+                matches.append(event)
+            continue
+        if report.get("status") != "waiting_model":
+            continue
+        try:
+            target_typed, target_report, _ = _quality_recheck_report_and_typed({
+                "recheck_stage_manifest_path": event["recheck_stage_manifest_path"],
+                "stage_kind": request["stage_kind"],
+                "allow_controlled_test": request["allow_controlled_test"],
+            }, manifest_path)
+            target_role = next(item for item in target_typed["manifest"]["inputs"]
+                               if item.get("role") == "recheck_request")
+            target_request = load_workflow_request(
+                resolve_local_path(target_role["path"], require_exists=True), "quality_control_recheck_request")
+            if (target_request.get("model_task_stage_manifest_path") == str(stage_manifest)
+                    and target_report.get("pause_event_refs") == report.get("pause_event_refs")):
+                _quality_history_model_pair(target_request, target_typed, manifest_path)
+                matches.append(event)
+        except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError):
+            continue
+    if len(matches) != 1:
+        return None
+    event = matches[0]
+    refs = report.get("pause_event_refs")
+    accepted = report.get("accepted_revision", {})
+    if (not isinstance(event.get("accepted_revision"), dict)
+            or any(accepted.get(key) != value for key, value in event["accepted_revision"].items())
+            or event.get("resolved_pause_refs") != refs):
+        return None
+    if report.get("status") == "awaiting_human_review":
+        _quality_history_model_pair(request, typed, manifest_path)
+    return event
+
+
+def _promote_quality_resolution(node: dict[str, Any], node_record: dict[str, Any],
+                                manifest_path: Path) -> None:
+    if node["command_kind"] != "quality_recheck" or node_record.get("status") != "waiting_human":
+        return
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    request = load_workflow_request(request_path, "quality_control_recheck_request")
+    typed, report = _validate_quality_recheck_stage(request, node_record, manifest_path)
+    if _matching_quality_resolution(request, typed, report, manifest_path) is not None:
+        node_record.update(status="complete", code="quality_resolution_matched")
+
+
+def _promote_quality_model_export(order: list[dict[str, Any]], node_records: dict[str, dict[str, Any]],
+                                  manifest_path: Path) -> None:
+    request_nodes = {node["node_id"]: node for node in order}
+    for node in order:
+        record = node_records[node["node_id"]]
+        if node["command_kind"] != "quality_recheck" or record.get("status") != "waiting_model":
+            continue
+        request_path = resolve_local_path(str(record.get("request_path", "")), require_exists=True)
+        request = load_workflow_request(request_path, "quality_control_recheck_request")
+        typed, report = _validate_quality_recheck_stage(request, record, manifest_path)
+        if report.get("status") != "waiting_model":
+            continue
+        for consumer in order:
+            consumer_record = node_records[consumer["node_id"]]
+            if (node["node_id"] not in consumer.get("depends_on", [])
+                    or consumer["command_kind"] != "quality_recheck"
+                    or consumer_record.get("status") != "complete"):
+                continue
+            refs = [reference for reference in consumer.get("input_refs", [])
+                    if reference.get("target_field") == "/model_task_stage_manifest_path"]
+            if (len(refs) != 1 or refs[0].get("node_id") != node["node_id"]
+                    or refs[0].get("output_name") != "stage-manifest.json"):
+                continue
+            consumer_path = resolve_local_path(str(consumer_record.get("request_path", "")), require_exists=True)
+            consumer_request = load_workflow_request(consumer_path, "quality_control_recheck_request")
+            if consumer_request.get("model_task_stage_manifest_path") != record.get("output_paths", {}).get("stage-manifest.json"):
+                continue
+            consumer_typed, consumer_report = _validate_quality_recheck_stage(
+                consumer_request, consumer_record, manifest_path)
+            if (consumer_report.get("status") == "awaiting_human_review"
+                    and _matching_quality_resolution(consumer_request, consumer_typed,
+                                                     consumer_report, manifest_path) is not None):
+                record.update(status="complete", code="model_result_imported")
+                break
+
+
+def _validate_quality_recheck_stage(request: dict[str, Any], node_record: dict[str, Any],
+                                    manifest_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate a committed quality wait stage and its current pause bindings."""
+    from quality_control import resolve_quality_control
+
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    saved_request = load_workflow_request(request_path, "quality_control_recheck_request")
+    if saved_request != request or _sha(canonical_json(saved_request)) != node_record.get("request_sha256"):
+        raise WorkflowFailure("completed_request_changed")
+    stage_manifest = manifest_path.parent / "workflow-stages" / _safe_component(request["stage_id"], "stage_id") / "stage-manifest.json"
+    typed = validate_workflow_stage(stage_manifest, expected_stage_type="quality_recheck",
+        allow_controlled_test=request["allow_controlled_test"])
+    payload = {key: value for key, value in request.items() if key != "manifest_path"}
+    stage_record = typed["manifest"]
+    if (stage_record.get("job_id") != validate_job_manifest(manifest_path)["manifest"]["job_id"]
+            or stage_record.get("stage_id") != request["stage_id"]
+            or stage_record.get("request_sha256") != _sha(canonical_json(payload))):
+        raise WorkflowFailure("quality_recheck_stage_binding_mismatch")
+    inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+              for item in stage_record["inputs"]}
+    if inputs.get("recheck_request") != request_path:
+        raise WorkflowFailure("quality_recheck_request_input_mismatch")
+
+    outputs = typed["output_paths"]
+    required = {"recheck-report.json", "required-human-review.json", "rules-manifest.json"}
+    if not required.issubset(outputs) or set(outputs) - (required | {"recheck-model-task.json"}):
+        raise WorkflowFailure("quality_recheck_outputs_mismatch")
+    if request.get("model_task_id") and "recheck-model-task.json" not in outputs:
+        raise WorkflowFailure("quality_recheck_model_task_missing")
+    report = load_json(outputs["recheck-report.json"])
+    review = load_json(outputs["required-human-review.json"])
+    rules = load_json(outputs["rules-manifest.json"])
+    from workflow_contract import validate_workflow_document
+    validate_workflow_document(report, "quality_control_recheck_report")
+    validate_workflow_document(review, "quality_control_required_human_review")
+    validate_workflow_document(rules, "quality_control_rules_manifest")
+    if report.get("stage_kind") != request.get("stage_kind"):
+        raise WorkflowFailure("quality_recheck_stage_kind_mismatch")
+    current = resolve_quality_control(manifest_path, stage_kind=request["stage_kind"], purpose="integrity_only")
+    if report["status"] not in {"waiting_model", "awaiting_human_review"}:
+        raise WorkflowFailure("quality_recheck_not_waiting")
+
+    if current["paused"]:
+        expected_refs = {event["event_id"]: event["event_sha256"] for event in current["pause_events"]}
+        report_refs = report["pause_event_refs"]
+        actual_refs = {item["event_id"]: item["event_sha256"] for item in report_refs}
+        if len(actual_refs) != len(report_refs) or actual_refs != expected_refs:
+            raise WorkflowFailure("quality_recheck_pause_scope_stale")
+    elif _matching_quality_resolution(request, typed, report, manifest_path) is None:
+        raise WorkflowFailure("quality_recheck_pause_scope_stale")
+    else:
+        # A current exact resolution is validated from the append-only history
+        # by the public resolver; replaying the old live-pause request is stale.
+        return typed, report
+
+    # Re-run the fixed public component CLI against the immutable request. Its
+    # deterministic stage commit proves report, rules, task, result, and inputs
+    # still match what the workflow recorded; a wait code alone is insufficient.
+    script = Path(__file__).resolve().parent / "quality_control.py"
+    replay = subprocess.run([sys.executable, "-X", "utf8", str(script), "recheck", "--request", str(request_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", check=False)
+    try:
+        replay_response = json.loads(replay.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("quality_recheck_replay_invalid") from error
+    expected_code = "waiting_model" if report["status"] == "waiting_model" else "recheck_requires_review"
+    expected_output_files = {str(path.resolve()) for path in outputs.values()}
+    replay_files = replay_response.get("output_files")
+    if (replay.returncode != 2 or replay_response.get("status") != "blocked"
+            or replay_response.get("code") != expected_code
+            or replay_response.get("stage_manifest") != str(stage_manifest)
+            or not isinstance(replay_files, list)
+            or {str(resolve_local_path(value, require_exists=True)) for value in replay_files} != expected_output_files):
+        raise WorkflowFailure("quality_recheck_replay_mismatch")
+    rechecked = validate_workflow_stage(stage_manifest, expected_stage_type="quality_recheck",
+        allow_controlled_test=request["allow_controlled_test"])
+    if (rechecked["manifest"].get("manifest_sha256") != stage_record.get("manifest_sha256")
+            or {name: hash_file(path) for name, path in rechecked["output_paths"].items()}
+                != {name: hash_file(path) for name, path in outputs.items()}):
+        raise WorkflowFailure("quality_recheck_replay_changed_snapshot")
+    return typed, report
+
+
+def _cache_inspect_response_path(node_record: dict[str, Any]) -> Path:
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    return request_path.parent / "response.json"
+
+
+def _validate_cache_inspect_response(response: Any) -> bytes:
+    if (not isinstance(response, dict) or set(response) != {"status", "code", "entries"}
+            or response.get("status") != "complete" or response.get("code") != "cache_inspected"
+            or not isinstance(response.get("entries"), list)
+            or any(not isinstance(entry, dict) for entry in response["entries"])):
+        raise WorkflowFailure("cache_inspection_response_invalid")
+    return canonical_json(response)
+
+
+def _replay_cache_inspect(node_record: dict[str, Any], manifest_path: Path) -> bytes:
+    request_path = resolve_local_path(str(node_record.get("request_path", "")), require_exists=True)
+    request = load_workflow_request(request_path, "workflow_request")
+    _validate_cache_inspect_request(request, manifest_path)
+    script = Path(__file__).resolve().parent / "workflow_cache.py"
+    result = subprocess.run([sys.executable, "-X", "utf8", str(script), "inspect", "--request", str(request_path)],
+                           cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", check=False)
+    try:
+        response = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise WorkflowFailure("completed_output_changed", "Cache inspection no longer returns a valid response.") from error
+    try:
+        snapshot = _validate_cache_inspect_response(response)
+    except WorkflowFailure as error:
+        raise WorkflowFailure("completed_output_changed", str(error)) from error
+    if result.returncode != 0:
+        raise WorkflowFailure("completed_output_changed", "Cache inspection no longer completes successfully.")
+    return snapshot
+
+
+def _package_review_completed_paths(kind: str, request: dict[str, Any], node_record: dict[str, Any],
+                                   manifest_path: Path, output_files: Any = None) -> dict[str, Path]:
+    """Resolve and validate package-review outputs from their actual typed origin stage."""
+    recorded_paths = node_record.get("output_paths")
+    if output_files is not None:
+        if (not isinstance(output_files, list) or len(output_files) != 3
+                or any(not isinstance(value, str) for value in output_files)):
+            raise WorkflowFailure("package_review_output_paths_invalid")
+        resolved = [resolve_local_path(value, require_exists=True) for value in output_files]
+        names = [path.name for path in resolved]
+        if len(set(names)) != len(names) or set(names) != {
+                "submission.json", "ledger.json", "stage-manifest.json"}:
+            raise WorkflowFailure("package_review_output_paths_invalid")
+        recorded_paths = dict(zip(names, resolved))
+    if (not isinstance(recorded_paths, dict)
+            or set(recorded_paths) != {"submission.json", "ledger.json", "stage-manifest.json"}
+            or any(not isinstance(value, str | Path) for value in recorded_paths.values())):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+    actual_paths = {name: resolve_local_path(str(value), require_exists=True)
+                    for name, value in recorded_paths.items()}
+    stage_manifest = actual_paths["stage-manifest.json"]
+    job_root = manifest_path.parent.parent.resolve()
+    stage_root = (manifest_path.parent / "workflow-stages").resolve()
+    if (stage_manifest.name != "stage-manifest.json"
+            or stage_manifest.parent.parent != stage_root
+            or not is_within(stage_manifest, job_root)):
+        raise WorkflowFailure("package_review_stage_outside_job")
+    expected_names = {"stage-manifest.json", "submission.json", "ledger.json"}
+    if any(path.parent != stage_manifest.parent for path in actual_paths.values()):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+
+    from package_review import load_package_review_stage
+
+    allow_controlled = bool(request.get("allow_controlled_test", False))
+    try:
+        typed = validate_workflow_stage(stage_manifest, expected_stage_type="package_review_submit",
+                                        required_outputs={"submission.json", "ledger.json"},
+                                        allow_controlled_test=allow_controlled)
+        loaded = load_package_review_stage(stage_manifest, allow_controlled_test=allow_controlled)
+    except WorkflowError as error:
+        raise WorkflowFailure(error.code, str(error)) from error
+    expected_paths = {name: path.resolve() for name, path in typed["output_paths"].items()}
+    expected_paths["stage-manifest.json"] = stage_manifest
+    if (not loaded["current"] or set(expected_paths) != expected_names or actual_paths != expected_paths
+            or loaded["stage"]["job"]["manifest_path"] != manifest_path):
+        raise WorkflowFailure("package_review_output_paths_invalid")
+
+    origin_inputs = {item["role"]: resolve_local_path(item["path"], require_exists=True)
+                     for item in typed["manifest"]["inputs"]}
+    origin_request_path = origin_inputs.get("request")
+    if origin_request_path is None:
+        raise WorkflowFailure("package_review_origin_request_invalid")
+    origin_request = load_workflow_request(origin_request_path, "package_review_request")
+    origin_digest = _sha(canonical_json(origin_request))
+    if (typed["manifest"].get("request_sha256") != origin_digest
+            or origin_request.get("stage_id") != typed["manifest"].get("stage_id")):
+        raise WorkflowFailure("package_review_origin_request_invalid")
+    current_digest = _sha(canonical_json(request))
+    if origin_digest != current_digest:
+        if kind != "package_review_submit":
+            raise WorkflowFailure("package_review_request_binding_mismatch")
+        origin_body = dict(origin_request)
+        current_body = dict(request)
+        origin_body.pop("stage_id", None)
+        current_body.pop("stage_id", None)
+        if (origin_request.get("stage_id") == request.get("stage_id")
+                or _sha(canonical_json(origin_body)) != _sha(canonical_json(current_body))):
+            raise WorkflowFailure("package_review_request_binding_mismatch")
+    return actual_paths
 
 
 def _replay_fixed_request(kind: str, node_record: dict[str, Any]) -> None:
@@ -568,6 +1401,26 @@ def _verify_completed(node: dict[str, Any], record: dict[str, Any], manifest_pat
         expected_paths["stage-manifest.json"] = str(stage_manifest.resolve())
         if record["output_paths"] != expected_paths:
             raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] == "workflow_cache_inspect":
+        _validate_cache_inspect_request(request, manifest_path)
+        response_path = _cache_inspect_response_path(record).resolve()
+        if record.get("output_paths") != {"response.json": str(response_path)}:
+            raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] in {"package_review_submit", "package_review_status"}:
+        actual_paths = _package_review_completed_paths(
+            node["command_kind"], request, record, manifest_path)
+        expected_paths = {name: str(path.resolve()) for name, path in actual_paths.items()}
+        if record["output_paths"] != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
+    elif node["command_kind"] == "quality_resume":
+        actual_paths = _validate_quality_resume_completed(request, record, node["request"], manifest_path)
+        expected_paths = {name: str(path.resolve()) for name, path in actual_paths.items()}
+        if record.get("output_paths") != expected_paths:
+            raise WorkflowFailure("completed_output_path_changed")
+        actual = {name: hash_file(path) for name, path in actual_paths.items()}
+        if not actual or actual != record.get("output_sha256", {}):
+            raise WorkflowFailure("completed_output_changed")
+        return
     elif node["command_kind"] in STAGE_TYPES and isinstance(record.get("output_paths"), dict):
         stage_manifest = manifest_path.parent / "workflow-stages" / request["stage_id"] / "stage-manifest.json"
         typed = validate_workflow_stage(stage_manifest, expected_stage_type=STAGE_TYPES[node["command_kind"]],
@@ -635,6 +1488,23 @@ def _acquire(run_dir: Path) -> Path:
 
 
 def _dependency_ready(node: dict[str, Any], node_records: dict[str, dict[str, Any]], request_nodes: dict[str, dict[str, Any]]) -> bool:
+    if node["command_kind"] == "quality_recheck":
+        quality_request = node["request"]
+        importing_model = ("model_task_stage_manifest_path" in quality_request
+                           or "model_result_path" in quality_request)
+        if not importing_model:
+            return all(node_records[item]["status"] == "complete" for item in node["depends_on"])
+        if (len(node["depends_on"]) != 1
+                or node_records[node["depends_on"][0]]["status"] not in {"waiting_model", "complete"}
+                or request_nodes[node["depends_on"][0]]["command_kind"] != "quality_recheck"):
+            return False
+        source_id = node["depends_on"][0]
+        bound_refs = [reference for reference in node["input_refs"]
+                      if reference.get("target_field") == "/model_task_stage_manifest_path"]
+        result_path = quality_request.get("model_result_path")
+        return (len(bound_refs) == 1 and bound_refs[0].get("node_id") == source_id
+                and bound_refs[0].get("output_name") == "stage-manifest.json"
+                and isinstance(result_path, str) and Path(result_path).is_file())
     if all(node_records[item]["status"] == "complete" for item in node["depends_on"]):
         return True
     import_kinds = {"translation_import", "requirements_import", "semantic_import"}
@@ -662,18 +1532,33 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
     attempt = int(node_record["attempt"]) + 1
     bound = _bind_request(node, {key: _bound_output_map(value) for key, value in all_records.items()},
                           all_nodes, manifest_path, attempt=attempt)
+    external_inputs: dict[str, Any] = {}
+    if kind == "quality_resume":
+        try:
+            materialized, external_inputs = _materialize_quality_resume_request(bound)
+        except WorkflowFailure as error:
+            node_record.update(status="failed", exit_code=3, code=error.code)
+            _save_run(record_path, record)
+            return "failed"
+        if materialized is None:
+            node_record.update(status="waiting_human", exit_code=2, code="reviewer_events_missing",
+                request_path=None, output_paths={}, output_sha256={}, external_inputs={})
+            _save_run(record_path, record)
+            return "waiting_human"
+        bound = materialized
     _schema(bound, adapter[2])
     node_dir = run_dir / "nodes" / node["node_id"] / f"attempt-{attempt:04d}"
     node_dir.mkdir(parents=True, exist_ok=False)
     request_path = node_dir / "request.json"
     _atomic_write(request_path, canonical_json(bound))
     node_record.update(status="running", attempt=attempt, request_sha256=_sha(canonical_json(bound)),
-                       request_path=str(request_path), output_paths={}, output_sha256={}, exit_code=None, code="running")
+                       request_path=str(request_path), output_paths={}, output_sha256={},
+                       external_inputs=external_inputs, exit_code=None, code="running")
     cache_status = "not_cacheable"
     cache_key: str | None = None
     key_material: dict[str, Any] | None = None
     lookup_elapsed = 0
-    if request.get("cache_mode") == "read_write":
+    if request.get("cache_mode") == "read_write" and kind not in {"quality_recheck", "quality_resume"}:
         lookup_started = time.monotonic()
         try:
             import workflow_cache
@@ -763,12 +1648,35 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
         try:
             if adapter[3] in {"quality_status", "quality_record", "activity_record"}:
                 _atomic_write(node_dir / "response.json", canonical_json(child))
-            hashes = _node_output_hashes({**node, "request": bound}, node_record, manifest_path)
-            paths = _output_paths({**node, "request": bound}, manifest_path)
+            if adapter[3] == "workflow_cache_inspect":
+                _validate_cache_inspect_request(bound, manifest_path)
+                snapshot = _validate_cache_inspect_response(child)
+                response_path = node_dir / "response.json"
+                _atomic_write(response_path, snapshot)
+                actual_paths = {"response.json": response_path}
+                hashes = {"response.json": hash_file(response_path)}
+            elif adapter[3] == "quality_resume":
+                actual_paths = _validate_quality_resume_completed(bound, node_record, node["request"], manifest_path)
+                listed = child.get("output_files")
+                allowed = {str(path.resolve()) for path in actual_paths.values()}
+                if (child.get("code") not in {"resumed", "idempotent_resume"}
+                        or not isinstance(listed, list) or not listed
+                        or any(str(resolve_local_path(value, require_exists=True)) not in allowed for value in listed)
+                        or str(resolve_local_path(listed[0], require_exists=True))
+                            != str(actual_paths["event.json"].resolve())):
+                    raise WorkflowFailure("quality_resume_output_paths_mismatch")
+                hashes = {name: hash_file(path) for name, path in actual_paths.items()}
+            elif adapter[3] in {"package_review_submit", "package_review_status"}:
+                actual_paths = _package_review_completed_paths(
+                    kind, bound, node_record, manifest_path, child.get("output_files"))
+                hashes = {name: hash_file(path) for name, path in actual_paths.items()}
+            else:
+                hashes = _node_output_hashes({**node, "request": bound}, node_record, manifest_path)
+                paths = _output_paths({**node, "request": bound}, manifest_path)
+                actual_paths = {}
             if adapter[3] == "registration":
                 actual_paths = {name: path for name, path in paths.items() if path.is_file()}
-            else:
-                actual_paths = {}
+            elif adapter[3] not in {"package_review_submit", "package_review_status", "workflow_cache_inspect", "quality_resume"}:
                 if adapter[3] == "quality_status":
                     actual_paths = {"response.json": node_dir / "response.json"}
                 elif adapter[3] == "quality_record":
@@ -798,7 +1706,7 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
             if not hashes or not actual_paths:
                 raise WorkflowFailure("typed_output_missing")
             state = "complete"
-            if adapter[3] == "task_export":
+            if adapter[3] in {"task_export", "requirements_export", "semantic_export"}:
                 task_status_path = actual_paths.get("task-status.json")
                 if task_status_path and load_json(task_status_path).get("status") == "waiting_model":
                     state = "waiting_model"
@@ -808,6 +1716,31 @@ def _execute_node(node: dict[str, Any], node_record: dict[str, Any], request: di
         except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
             state = "stale" if getattr(error, "code", "") in {"source_hash_mismatch", "policy_hash_mismatch", "completed_output_changed"} else "failed"
             node_record.update(status=state, exit_code=process.returncode, code=getattr(error, "code", "typed_validation_failed"))
+    elif process.returncode == 2 and adapter[3] == "quality_recheck":
+        try:
+            stage_path = manifest_path.parent / "workflow-stages" / bound["stage_id"] / "stage-manifest.json"
+            if child.get("stage_manifest") != str(stage_path):
+                raise WorkflowFailure("quality_recheck_stage_path_mismatch")
+            typed, report = _validate_quality_recheck_stage(bound, node_record, manifest_path)
+            if report["status"] == "waiting_model" and code == "waiting_model":
+                state = "waiting_model"
+            elif report["status"] == "awaiting_human_review" and code == "recheck_requires_review":
+                state = "waiting_human"
+            else:
+                raise WorkflowFailure("quality_recheck_wait_response_mismatch")
+            actual_paths = dict(typed["output_paths"])
+            actual_paths["stage-manifest.json"] = stage_path
+            listed = child.get("output_files")
+            expected_listed = {str(path.resolve()) for name, path in typed["output_paths"].items()}
+            if (not isinstance(listed, list)
+                    or {str(resolve_local_path(value, require_exists=True)) for value in listed} != expected_listed):
+                raise WorkflowFailure("quality_recheck_output_paths_mismatch")
+            node_record.update(status=state, output_paths={name: str(path.resolve()) for name, path in actual_paths.items()},
+                output_sha256={name: hash_file(path) for name, path in actual_paths.items()}, exit_code=2, code=code)
+        except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
+            state = "failed"
+            node_record.update(status="failed", exit_code=2,
+                               code=getattr(error, "code", "quality_recheck_typed_validation_failed"))
     elif process.returncode == 2:
         state = "waiting_model" if code in {"waiting_model", "trace_record_missing"} else "waiting_human" if code == "waiting_human" else "blocked"
         node_record.update(status=state, exit_code=2, code=code)
@@ -860,9 +1793,13 @@ def _drive(request_path: Path, command: str, through: str | None) -> int:
         node_records = {item["node_id"]: item for item in record["nodes"]}
         for node in order:
             item = node_records[node["node_id"]]
-            if item["status"] in {"complete", "waiting_model"}:
+            if (node["command_kind"] == "quality_resume" and item["status"] == "waiting_human"
+                    and item.get("code") == "reviewer_events_missing" and item.get("attempt") == 0):
+                continue
+            if item["status"] in {"complete", "waiting_model", "waiting_human"}:
                 try:
                     _verify_completed(node, item, manifest_path)
+                    _promote_quality_resolution(node, item, manifest_path)
                 except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError) as error:
                     item.update(status="stale", code=getattr(error, "code", "completed_output_changed"))
                     _save_run(record_path, record)
@@ -878,6 +1815,16 @@ def _drive(request_path: Path, command: str, through: str | None) -> int:
                     reached = True
                     break
                 continue
+            if item["status"] in {"waiting_model", "waiting_human"}:
+                if (node["command_kind"] == "quality_resume" and item["code"] == "reviewer_events_missing"
+                        and item["attempt"] == 0):
+                    event_path = resolve_local_path(node["request"]["reviewer_events_path"])
+                    if event_path.is_file() and not is_link_or_reparse(event_path):
+                        item.update(status="pending", code="reviewer_events_available")
+                    else:
+                        continue
+                else:
+                    continue
             if item["status"] == "waiting_model":
                 # Preserve the exported task and its attempt identity while an
                 # external producer works. A dependent import owns resumption.
@@ -900,8 +1847,33 @@ def _drive(request_path: Path, command: str, through: str | None) -> int:
             if item["status"] != "waiting_model":
                 continue
             consumers = [candidate for candidate in order if node["node_id"] in candidate["depends_on"]
-                         and candidate["command_kind"] in {"translation_import", "requirements_import", "semantic_import"}]
-            if consumers and all(node_records[consumer["node_id"]]["status"] == "complete" for consumer in consumers):
+                         and candidate["command_kind"] in {"translation_import", "requirements_import", "semantic_import", "quality_recheck"}]
+            completed_consumers = []
+            for consumer in consumers:
+                consumer_record = node_records[consumer["node_id"]]
+                if consumer["command_kind"] == "quality_recheck":
+                    refs = [reference for reference in consumer["input_refs"]
+                            if reference.get("target_field") == "/model_task_stage_manifest_path"]
+                    if (consumer_record["status"] not in {"waiting_human", "complete"} or len(refs) != 1
+                            or refs[0].get("node_id") != node["node_id"]
+                            or refs[0].get("output_name") != "stage-manifest.json"
+                            or consumer_record.get("request_path") is None):
+                        continue
+                    imported_request = load_workflow_request(
+                        resolve_local_path(consumer_record["request_path"], require_exists=True),
+                        "quality_control_recheck_request")
+                    if imported_request.get("model_task_stage_manifest_path") != item["output_paths"].get("stage-manifest.json"):
+                        continue
+                    try:
+                        _, imported_report = _validate_quality_recheck_stage(imported_request, consumer_record, manifest_path)
+                    except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError):
+                        continue
+                    if imported_report.get("status") != "awaiting_human_review":
+                        continue
+                elif consumer_record["status"] != "complete":
+                    continue
+                completed_consumers.append(consumer)
+            if consumers and len(completed_consumers) == len(consumers):
                 item.update(status="complete", code="model_result_imported")
         record["status"] = "pending" if through and reached else _overall(record)
         _save_run(record_path, record)
@@ -926,12 +1898,17 @@ def _status(request_path: Path) -> int:
     manifest_path, _ = _validate_plan_inputs(request, order, root, root_manifest)
     nodes = {node["node_id"]: node for node in order}
     for item in record["nodes"]:
-        if item["status"] in {"complete", "waiting_model"}:
+        if (item["command_kind"] == "quality_resume" and item["status"] == "waiting_human"
+                and item.get("code") == "reviewer_events_missing" and item.get("attempt") == 0):
+            continue
+        if item["status"] in {"complete", "waiting_model", "waiting_human"}:
             try:
                 _verify_completed(nodes[item["node_id"]], item, manifest_path)
+                _promote_quality_resolution(nodes[item["node_id"]], item, manifest_path)
             except (WorkflowFailure, WorkflowError, ContractError, OSError, ValueError, KeyError, TypeError):
                 item["status"] = "stale"
                 item["code"] = "completed_output_changed"
+    _promote_quality_model_export(order, {item["node_id"]: item for item in record["nodes"]}, manifest_path)
     record["status"] = _overall(record)
     return _response(record["status"], "status", request, record, run_dir)
 

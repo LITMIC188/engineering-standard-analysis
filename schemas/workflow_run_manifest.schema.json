@@ -23,6 +23,13 @@
           "request_path": {"type": ["string", "null"]},
           "output_paths": {"type": "object", "additionalProperties": {"type": "string"}},
           "output_sha256": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+          "external_inputs": {"type": "object", "additionalProperties": false,
+            "properties": {"reviewer_events": {"type": "object", "additionalProperties": false,
+              "required": ["path", "sha256"], "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+              }}}
+          },
           "exit_code": {"type": ["integer", "null"]},
           "code": {"type": ["string", "null"]},
           "cache_status": {"enum": ["hit", "miss", "invalid", "not_cacheable"]},
