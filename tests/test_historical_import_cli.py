@@ -28,7 +28,15 @@ class HistoricalImportCliTests(unittest.TestCase):
 
     def test_missing_registered_job_is_rejected_with_a_structured_result(self) -> None:
         """Historical evidence cannot be attached without a ready registered job."""
-        _, response = self.invoke(ROOT / "tests" / "fixtures" / "historical-import-missing.json", 3)
+        fixture = ROOT / "tests" / "fixtures" / "historical-import-missing.json"
+        with tempfile.TemporaryDirectory() as directory:
+            temporary = Path(directory).resolve()
+            request = json.loads(fixture.read_text(encoding="utf-8"))
+            for key in ("manifest_path", "batch_path", "mapping_path"):
+                request[key] = str(temporary / Path(request[key]).name)
+            request_path = temporary / "request.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            _, response = self.invoke(request_path, 3)
         self.assertEqual(response["status"], "rejected")
         self.assertEqual(response["code"], "path_missing")
 

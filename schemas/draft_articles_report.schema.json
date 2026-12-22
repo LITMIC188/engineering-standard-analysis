@@ -20,6 +20,10 @@
     "blocks": {"type": "array"},
     "missing_block_ids": {"type": "array", "items": {"type": "string"}},
     "token_differences": {"type": "array"},
-    "warnings": {"type": "array"}
-  }
+    "warnings": {"type": "array"},
+    "evaluation_only": {"type": "boolean"}, "source_status": {"const": "source_pending_review"},
+    "pass_eligible": {"const": false}, "human_reviewed": {"const": false},
+    "requirements_stage_manifest_path": {"type": "string", "minLength": 1}
+  },
+  "allOf": [{"if": {"properties": {"evaluation_only": {"const": true}}, "required": ["evaluation_only"]}, "then": {"required": ["source_status", "pass_eligible", "human_reviewed", "requirements_stage_manifest_path"]}}]
 }

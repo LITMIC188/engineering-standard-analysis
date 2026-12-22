@@ -379,10 +379,16 @@ def _validate_history_origin(stage: dict[str, Any], submission: dict[str, Any], 
     _validate_document(decision, "package_review_decision")
     _validate_document(config, "package_review_reviewer_config")
 
-    bundle_stage = validate_workflow_stage(Path(inputs["bundle_stage_manifest"]["path"]),
-        expected_stage_type="audit_bundle", required_outputs={"bundle-manifest.json"}, allow_controlled_test=True)
-    bundle = load_json(bundle_stage["output_paths"]["bundle-manifest.json"])
-    _validate_document(bundle, "audit_bundle_manifest")
+    bundle_path = Path(inputs["bundle_stage_manifest"]["path"])
+    if load_json(bundle_path).get("stage_type") == "received_audit_bundle":
+        from received_bundle import load_received_history_manifest
+
+        bundle = load_received_history_manifest(bundle_path, allow_controlled_test=request["allow_controlled_test"])
+    else:
+        bundle_stage = validate_workflow_stage(bundle_path, expected_stage_type="audit_bundle",
+            required_outputs={"bundle-manifest.json"}, allow_controlled_test=True)
+        bundle = load_json(bundle_stage["output_paths"]["bundle-manifest.json"])
+        _validate_document(bundle, "audit_bundle_manifest")
     verify_stage = validate_workflow_stage(Path(inputs["review_vault_verify_stage_manifest"]["path"]),
         expected_stage_type="review_vault_verify", required_outputs={"verify-report.json"}, allow_controlled_test=True)
     verify_request_input = next((item for item in verify_stage["manifest"]["inputs"] if item["role"] == "request"), None)

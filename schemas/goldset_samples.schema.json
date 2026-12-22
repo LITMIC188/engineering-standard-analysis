@@ -3,7 +3,8 @@
   "type": "object", "additionalProperties": false,
   "required": ["schema_version", "job_id", "input_identity", "standard_id", "edition", "source_sha256", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "requirements_execution_kind", "requirements_source_execution_kind", "requirements_model_execution_kind", "requirements_evidence_kind", "evidence_kind", "source_mode", "producer", "test_only", "samples"],
   "properties": {
-    "schema_version": {"const": "1.0"}, "job_id": {"type": "string", "minLength": 1},
+    "candidate_scan_policy": {"enum": ["legacy_v1", "ocr_risk_v2", "coverage_v3", "coverage_v4", "coverage_v5", "coverage_v6"]},
+    "evaluation_only": {"const": true}, "source_status": {"const": "source_pending_review"}, "pass_eligible": {"const": false}, "human_reviewed": {"const": false}, "schema_version": {"const": "1.0"}, "job_id": {"type": "string", "minLength": 1},
     "input_identity": {"type": "string", "minLength": 1}, "standard_id": {"type": "string", "minLength": 1},
     "edition": {"type": "string", "minLength": 1}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "input_kind": {"enum": ["synthetic", "user_provided"]},
@@ -35,7 +36,7 @@
       }
     }}
   },
-  "allOf": [
+  "allOf": [{"if":{"properties":{"evaluation_only":{"const":true}},"required":["evaluation_only"]},"then":{"required":["source_status","pass_eligible","human_reviewed"]}},
     {"if": {"properties": {"source_mode": {"const": "source_only"}}, "required": ["source_mode"]},
      "then": {"properties": {"samples": {"items": {"properties": {"translation_required": {"const": false}, "translation_span": {"type": "null"}, "source_locator": {"$ref": "#/$defs/source_locator"}, "translation_text": {"type": "null"}, "translation_content_sha256": {"type": "null"}}}}}}},
     {"if": {"properties": {"source_mode": {"const": "paired_translation"}}, "required": ["source_mode"]},

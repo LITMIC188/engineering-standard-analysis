@@ -32,6 +32,8 @@ CLI stdout 为结构化 JSON，含 `status, code, output_files, next_steps` 及�
 
 task 绑定 job/source/version、原文块与上下文内容哈希、完整依赖签名、prompt_version、task_id、task_kind、expected_producer（model/effort/role）与 `request_sha256`。独立语义任务只含源文、译文和必要上下文，不含主任务解释、金标准答案或答案文件路径。任务文件内容仅为数据，不执行嵌入命令。
 
+H1 本地评测可显式在 translation export 请求中设置 `evaluation_only=true` 并给出 `requirements_stage_manifest_path`。该入口只使用经绑定的 `source_mode=pending_review` 要求阶段；要求阶段、源文候选、source advance 与所选原文块必须属于同一作业和来源，逐块原文完全一致，且每个所选块均须有类型化 `engineering` 或 `safety_critical` 要求。未知或普通风险不能通过该开关升级。任务、译文和导入报告固定带 `source_pending_review, pass_eligible=false, human_reviewed=false`，并绑定要求阶段依赖。未指定该开关时继续只允许 ready_for_draft。
+
 import 请求给出 `task_stage_manifest_path, result_path, attempt_id, allow_controlled_test`。result 具有 `task_id, task_kind, request_sha256, input_sha256, producer, result, evidence_refs`；producer 具有 `execution_kind=codex_task|controlled_test, model, effort, task_ref`。真实 Codex 任务须有实际本机任务/会话证据引用且 model/effort 与 export 配置一致；只验证字段相符与证据可回查，不宣称脚本认证了模型身份。自动化 fixtures 一律 controlled_test。未经实际任务执行不得把自填标签计作真实模型调用。
 
 导入校验 export 当前完整依赖、精确块/版本和 producer；源、上游稿件、上下文、prompt版本或控制状态变化即 stale/blocked，不就地升级。每个逻辑 task 的首次有效 attempt 可导入；同 attempt/相同内容幂等，改内容冲突；新结果要求重新 export 新 task_id，保留旧结果，不隐式选择多个候选中的最新者。输出 `result.json, import-report.json`；翻译另输出 `translation-draft.json`，含 block_id、原文、译文、来源、task/attempt refs、producer、`human_reviewed=false`。
@@ -43,6 +45,8 @@ import 请求给出 `task_stage_manifest_path, result_path, attempt_id, allow_co
 `draft_articles.py build --request ...` 消费 `candidate_stage_manifest_path, source_advance_manifest_path, translation_stage_manifest_paths, expected_block_ids, allow_controlled_test`。expected_block_ids 必须等于本次显式 source scope，不用“已有译块集合”冒充完整范围。按物理页/read_order/稳定ID排序，输出 `source.md, zh.md, bilingual.md, translation-report.json`。错身份/重复译块拒绝；缺块仍可输出有明显缺块占位的 incomplete 草稿，但不宣称完整或可通过后续普通消费。超出允许源范围不能渲染正文。中文源直接生成源语中文稿并标 translation_required=false，不伪造翻译运行。
 
 机器检查复用既有 token 检查（数字、单位大小写、负号、比较符、保护符、公式），逐块输出差异；语义检查另立证据。缺图像文字沿用来源警告与定位。旧 `validate_translation --strict`、`render_full_articles` 以及源文冻结门禁保持原义，不通过伪造 human_reviewed 去适配机器草稿。
+
+仅 evaluation-only 链可用相同 `evaluation_only=true` 和绑定的要求阶段构建待审范围文章稿。报告继续带 `source_pending_review, pass_eligible=false, human_reviewed=false`；普通 articles loader 与审计包/发布/暂存消费者拒绝该类材料。语义任务继承评测标记和要求阶段路径，语义报告、卡片及导入报告同样保持待审、不可通过、未人工审核。该入口仅供明确支持的 H1 评测消费者使用，不构成人工审核、冻结或生产 Vault 输出。
 
 `semantic_review.py export|import --request ...` 复用任务协议，绑定 articles 阶段、被审块集合和独立 reviewer producer。结果按每个被审块明确 `checked|unresolved`，含 findings（obligation/negation/condition/exception/terminology、source/translation span、理由、证据引用）；空对象或缺块不是“核验无差异”。`checked + findings=[]` 只有在完整块覆盖及有效实际/受控执行证据下才可记“模型未报差异”，仍非人工批准。输出 `semantic-report.json, cards.json, preview.md`；未知/无证据保持 unresolved。
 

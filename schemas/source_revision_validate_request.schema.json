@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_revision_validate_request.schema.json",
+  "title": "ESA source revision consumer validation request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "stage_manifest_path", "allow_controlled_test"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "stage_manifest_path": {"type": "string", "minLength": 1},
+    "allow_controlled_test": {"type": "boolean"}
+  }
+}

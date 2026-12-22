@@ -326,6 +326,8 @@ def _cli_preflight(ctx: dict[str, Any]) -> None:
                                "Configure a CLI that supports help, vault info, and read.")
     try:
         info = _cli_run([binary, f"vault={ctx['vault_name']}", "info"])
+        if 'command "info" not found' in (str(info.stdout) + str(info.stderr)).casefold():
+            info = _cli_run([binary, f"vault={ctx['vault_name']}", "vault", "info=path"])
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ReviewVaultError("blocked", "obsidian_cli_unavailable", "Obsidian CLI root probe failed.",
                                "Configure the named review Vault in the local Obsidian CLI.") from error

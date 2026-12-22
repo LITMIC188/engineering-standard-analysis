@@ -77,14 +77,9 @@ def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_m
                     job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Path], list[dict[str, Any]]]:
     candidate_path = resolve_local_path(str(candidate_manifest_path), require_exists=True)
     review_path = resolve_local_path(str(review_manifest_path), require_exists=True)
-    candidate_stage = validate_stage(candidate_path)
-    candidate_record = candidate_stage["manifest"]
-    if candidate_record.get("stage_type") not in {"source_text", "source_ocr"}:
-        raise ContractError("wrong_candidate_stage", "Candidate stage must be source_text or source_ocr.")
-    candidate_outputs = candidate_stage["output_paths"]
-    if "candidates.json" not in candidate_outputs:
-        raise ContractError("candidate_artifacts_missing", "Candidate stage must commit candidates.json.")
-    candidates = load_json(candidate_outputs["candidates.json"])
+    from source_review import _validate_candidate
+    candidates, candidate_outputs, candidate_record = _validate_candidate(candidate_path, job)
+    candidate_stage = {"manifest": candidate_record, "output_paths": candidate_outputs}
     candidate_source = candidates.get("source", {})
     if (not all(candidates.get(key) == job.get(key) for key in ("job_id", "input_identity", "standard_id", "edition"))
             or not isinstance(candidate_source, dict) or candidate_source.get("sha256") != job.get("source_sha256")
@@ -105,12 +100,13 @@ def _review_context(manifest_path: Path, candidate_manifest_path: Path, review_m
         raise ContractError("review_inputs_missing", "Review stage does not bind its expected inventory.")
     second_manifest = roles.get("second_candidate_stage_manifest")
     if isinstance(second_manifest, str):
-        second_stage = validate_stage(resolve_local_path(second_manifest, require_exists=True))
+        second_path = resolve_local_path(second_manifest, require_exists=True)
+        secondary, second_outputs, second_record = _validate_candidate(second_path, job)
+        second_stage = {"manifest": second_record, "output_paths": second_outputs}
         second_record = second_stage["manifest"]
         second_outputs = second_stage["output_paths"]
-        if second_record.get("stage_type") not in {"source_text", "source_ocr"} or "candidates.json" not in second_outputs:
-            raise ContractError("wrong_candidate_stage", "Second reviewed candidate must be a committed source_text or source_ocr stage.")
-        secondary = load_json(second_outputs["candidates.json"])
+        if second_record.get("stage_type") not in {"source_text", "source_ocr", "source_revision"} or "candidates.json" not in second_outputs:
+            raise ContractError("wrong_candidate_stage", "Second reviewed candidate must be a committed source_text, source_ocr or source_revision stage.")
         secondary_source = secondary.get("source", {})
         if (not all(secondary.get(key) == job.get(key) for key in ("job_id", "input_identity", "standard_id", "edition"))
                 or not isinstance(secondary_source, dict) or secondary_source.get("sha256") != job.get("source_sha256")
@@ -194,10 +190,19 @@ def _decision(job: dict[str, Any], candidates: dict[str, Any], inventory: dict[s
     page_by_number = {page.get("pdf_page"): page for page in page_records if isinstance(page, dict)}
     if not isinstance(registered_pages, int) or set(page_by_number) != set(range(1, registered_pages + 1)):
         block("Candidate package page coverage is incomplete or ambiguous for this standard source.", "candidate_pages_incomplete", set())
+    page_review = review.get("page_review", {})
+    resolved_pages = set(page_review.get("resolved_pages", []))
     for page_number, page in page_by_number.items():
-        if page.get("text_status") not in {"extracted", "ocr_candidate"} or page.get("warnings"):
+        agent_resolved = (page_number in resolved_pages and page.get("text_status") == "low_confidence"
+                          and set(page.get("warnings", [])) == {"below_minimum_confidence"})
+        if not agent_resolved and (page.get("text_status") not in {"extracted", "ocr_candidate"} or page.get("warnings")):
             page_blocks = {block_id for block_id, number in block_pages.items() if number == page_number}
             block(f"Physical page {page_number} has unresolved source or layout evidence.", "page_evidence_unavailable", page_blocks)
+
+    editorial_ids = set(page_review.get("blocked_block_ids", []))
+    if editorial_ids:
+        block("Agent layout or unresolved text remains a separate overlay, not approved source text.",
+              "agent_editorial_overlay_pending", editorial_ids)
 
     risk_tiers: dict[str, set[str]] = {}
     for item in risk_map.get("blocks", []):

@@ -25,7 +25,7 @@ from source_contract import (
 EXIT_CODES = {"complete": 0, "blocked": 2, "rejected": 3, "conflict": 4}
 DOMAINS = ("pages", "chapters", "normative_annexes", "tables", "figures", "references")
 REQUEST_FIELDS = {"schema_version", "manifest_path", "stage_id", "candidate_stage_manifest_path", "expected_inventory_path"}
-OPTIONAL_REQUEST_FIELDS = {"second_candidate_stage_manifest_path", "risk_map_path"}
+OPTIONAL_REQUEST_FIELDS = {"second_candidate_stage_manifest_path", "risk_map_path", "page_review_path", "page_review_sha256", "page_review_reviewer_id"}
 OUTPUTS = ["coverage-report.json", "cards.json", "preview.md"]
 NUMBER_RE = re.compile(r"(?<![\w.])[+-]?\d+(?:[.,]\d+)?(?:\s*[×x]\s*10\s*[⁻−-]?\s*\d+)?")
 UNIT_RE = re.compile(r"(?<!\w)(?:°\s*[CF]|mm|cm|km|m|µm|μm|kg|g|mg|N|kN|Pa|kPa|MPa|GPa|V|mV|A|mA|s|min|h|Hz|%|ppm)(?!\w)", re.I)
@@ -54,6 +54,11 @@ def _validate_request(path: Path) -> dict[str, Any]:
     for key in REQUEST_FIELDS - {"schema_version"}:
         if not isinstance(value.get(key), str) or not value[key].strip():
             raise ContractError("invalid_request", f"{key} must be a non-empty string.")
+    page_keys = {"page_review_path", "page_review_sha256", "page_review_reviewer_id"}
+    if keys & page_keys and not page_keys <= keys:
+        raise ContractError("invalid_request_fields", "Page review path, hash and reviewer identity must be provided together.")
+    if "page_review_sha256" in keys and not re.fullmatch(r"[0-9a-f]{64}", str(value["page_review_sha256"])):
+        raise ContractError("invalid_request", "Page review hash must be SHA-256.")
     for key in OPTIONAL_REQUEST_FIELDS & keys:
         if not isinstance(value[key], str) or not value[key].strip():
             raise ContractError("invalid_request", f"{key} must be a non-empty string when present.")
@@ -77,8 +82,16 @@ def _same_origin(candidate: dict[str, Any], manifest: dict[str, Any], job: dict[
 def _validate_candidate(stage_manifest: Path, registration: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Path], dict[str, Any]]:
     validated = validate_stage(stage_manifest)
     stage = validated["manifest"]
-    if stage.get("stage_type") not in {"source_text", "source_ocr"}:
-        raise ContractError("wrong_candidate_stage", "Candidate predecessor must be source_text or source_ocr.")
+    if stage.get("stage_type") not in {"source_text", "source_ocr", "source_revision"}:
+        raise ContractError("wrong_candidate_stage", "Candidate predecessor must be source_text, source_ocr or source_revision.")
+    # Revision stages are independently recomputed from their committed base
+    # and confirmation evidence by source_contract.validate_stage. They must
+    # not be routed through the OCR backend execution validator below.
+    if stage.get("stage_type") == "source_revision":
+        from source_revision import load_revision_stage
+
+        validated = load_revision_stage(stage_manifest, allow_controlled_test=True)
+        stage = validated["manifest"]
     outputs = validated["output_paths"]
     if "candidates.json" not in outputs or "inventory.json" not in outputs:
         raise ContractError("candidate_artifacts_missing", "Candidate stage must commit candidates.json and inventory.json.")
@@ -87,13 +100,14 @@ def _validate_candidate(stage_manifest: Path, registration: dict[str, Any]) -> t
     _same_origin(candidates, stage, registration)
     _validate_candidate_inventory(inventory, candidates, registration)
     producer = candidates.get("producer")
-    expected_kind = "text" if stage.get("stage_type") == "source_text" else "ocr"
+    expected_kind = {"source_text": "text", "source_ocr": "ocr", "source_revision": "revision"}[stage["stage_type"]]
     if (not isinstance(producer, dict) or producer.get("kind") != expected_kind
             or producer.get("execution_kind") not in {"actual_local", "controlled_test"}
             or candidates.get("input_kind") not in {"synthetic", "user_provided"}):
         raise ContractError("candidate_producer_invalid", "Candidate producer metadata does not match its source stage.")
     allowed_components = {"text": {"pypdf", "controlled-test-worker"},
-                          "ocr": {"rapidocr-onnxruntime", "controlled-test-worker"}}
+                          "ocr": {"rapidocr-onnxruntime", "controlled-test-worker"},
+                          "revision": {"esa-source-revision"}}
     if (candidates.get("schema_version") != "1.0" or producer.get("component") not in allowed_components[expected_kind]
             or not isinstance(producer.get("component_version"), str) or not producer["component_version"].strip()):
         raise ContractError("candidate_schema_invalid", "Candidate schema or producer component metadata does not match schema 1.0.")
@@ -448,7 +462,28 @@ def _compare_candidates(first: dict[str, Any], second: dict[str, Any], job: dict
                                    evidence=evidence, action="Review both raw excerpts against the original physical page."))
 
 
-def _review(request: dict[str, Any], request_path: Path, registration: dict[str, Any], job: dict[str, Any], request_hash: str) -> tuple[Path, dict[str, bytes], list[dict[str, str]]]:
+def _confirmed_table_cells(report_path: Path, current_ids: set[str], *, include_ancestors: bool) -> tuple[set[str], set[str]]:
+    """Identify surviving table cells in the already validated revision chain."""
+    confirmed: set[str] = set()
+    split_cells: set[str] = set()
+    surviving_ids = current_ids
+    while surviving_ids:
+        report = load_json(report_path)
+        for entry in report["corrections"]:
+            block_id = entry["new_block_id"]
+            if entry.get("table_cell") is not None and block_id in surviving_ids:
+                confirmed.add(block_id)
+                if entry.get("table_cell_slice") is not None:
+                    split_cells.add(block_id)
+        if not include_ancestors or report["base_producer"]["kind"] != "revision":
+            break
+        surviving_ids = surviving_ids.intersection(entry["block_id"] for entry in report["retained_blocks"])
+        report_path = Path(report["base_stage_manifest_path"]).with_name("revision-report.json")
+    return confirmed, split_cells
+
+
+def _review(request: dict[str, Any], request_path: Path, registration: dict[str, Any], job: dict[str, Any],
+            request_hash: str, *, include_ancestor_cells: bool = True) -> tuple[Path, dict[str, bytes], list[dict[str, str]]]:
     manifest_path = Path(request["manifest_path"])
     primary_manifest_path = resolve_local_path(request["candidate_stage_manifest_path"], require_exists=True)
     first, first_outputs, _ = _validate_candidate(primary_manifest_path, job)
@@ -560,6 +595,15 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
                                    pages=pages, blocks=matched_ids, expected={"label": item.get("label"), "source": item["source"]},
                                    risk=item_risk(item), evidence=item.get("evidence_refs", [])))
     candidate_inventory = load_json(first_outputs["inventory.json"])
+    # The validated revision report identifies confirmed cells. Numeric cell
+    # values can resemble numbered headings to the generic OCR inventory.
+    confirmed_cell_ids: set[str] = set()
+    split_cell_ids: set[str] = set()
+    if first.get("producer", {}).get("kind") == "revision":
+        confirmed_cell_ids, split_cell_ids = _confirmed_table_cells(
+            first_outputs["revision-report.json"], {block["block_id"] for block in first["blocks"]},
+            include_ancestors=include_ancestor_cells,
+        )
     for domain in DOMAINS:
         expected_record = domains.get(domain, {})
         expected_items = [item for item in expected_record.get("items", []) if item.get("status") == "candidate"]
@@ -570,6 +614,12 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
             source = item["source"]
             page = source.get("pdf_page")
             block_ids = [block_id for block_id in source.get("block_ids", []) if isinstance(block_id, str)]
+            if domain == "chapters" and block_ids:
+                if set(block_ids) <= split_cell_ids:
+                    continue
+                if (set(block_ids) <= confirmed_cell_ids
+                        and re.fullmatch(r"\d+\s+\d+/\d+", str(item.get("label", "")).strip())):
+                    continue
             if not isinstance(page, int):
                 cards.append(_card(["observed-item-location-unknown", domain, item["item_id"]], "observed_item_location_unknown",
                                    "A detected candidate inventory item has no physical page location.", job=job,
@@ -621,6 +671,23 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
                            action="Resolve the risk mapping against the source before routing this block."))
     if second is not None:
         _compare_candidates(first, second, job, cards, risks)
+    page_review_report: dict[str, Any] | None = None
+    page_review_inputs: list[dict[str, str]] = []
+    if "page_review_path" in request:
+        from source_page_review import validate_page_review
+        page_review_report, page_review_inputs = validate_page_review(
+            resolve_local_path(request["page_review_path"], require_exists=True),
+            request["page_review_sha256"], request["page_review_reviewer_id"],
+            first, primary_manifest_path, first_outputs, cards, job)
+        resolved_pages = set(page_review_report["resolved_pages"])
+        for card in cards:
+            locations = card["source_locations"]
+            if (card["category"] == "page_evidence_unavailable" and card["status"] == "open"
+                    and len(locations) == 1 and locations[0]["pdf_page"] in resolved_pages):
+                card.update(category="agent_page_review_notice", status="notice",
+                    reason="Attributed agent comparison resolved the OCR confidence signal; source and engineering approval remain open.",
+                    next_action="Retain editorial overlays and independent engineering review; this is not human signoff.")
+                card["evidence_refs"].append("agent-page-review:sha256=" + request["page_review_sha256"])
     cards.sort(key=lambda card: card["card_id"])
     if len({card["card_id"] for card in cards}) != len(cards):
         raise ContractError("card_id_collision", "Stable review card id collision detected; no review was committed.")
@@ -659,6 +726,9 @@ def _review(request: dict[str, Any], request_path: Path, registration: dict[str,
         inputs.append({"role": "risk_map", "path": str(risk_path), "sha256": hash_file(risk_path)})
     files = {"coverage-report.json": canonical_json(report), "cards.json": canonical_json(card_doc),
              "preview.md": "\n".join(preview).encode("utf-8")}
+    inputs.extend(page_review_inputs)
+    if page_review_report is not None:
+        files["page-review-report.json"] = canonical_json(page_review_report)
     return resolve_stage_directory(job, request["stage_id"]), files, inputs
 
 
@@ -674,12 +744,14 @@ def run(request_path: Path) -> int:
         normalized = {**request, "manifest_path": str(manifest_path),
                       "candidate_stage_manifest_path": str(resolve_local_path(request["candidate_stage_manifest_path"], require_exists=True)),
                       "expected_inventory_path": str(resolve_local_path(request["expected_inventory_path"], require_exists=True))}
-        for key in ("second_candidate_stage_manifest_path", "risk_map_path"):
+        for key in ("second_candidate_stage_manifest_path", "risk_map_path", "page_review_path"):
             if key in request:
                 normalized[key] = str(resolve_local_path(request[key], require_exists=True))
         request_hash = request_sha256(normalized)
         if target.exists():
             _, outputs = verify_existing_stage(target, request_hash)
+            if "page_review_path" in request:
+                load_review_stage(target / "stage-manifest.json")
             return _response("complete", "idempotent", sorted([*outputs, "stage-manifest.json"]))
         target, files, inputs = _review(request, safe_request, registration, job, request_hash)
         verify_stage_inputs({"manifest_path": str(manifest_path), "manifest": job}, inputs)
@@ -697,7 +769,7 @@ def run(request_path: Path) -> int:
             write_new_file(target / "stage-manifest.json", canonical_json(record))
         except (OSError, ContractError) as error:
             raise ContractError("stage_commit_failed", "Review stage commit was incomplete; retain it and retry with a new stage_id.") from error
-        return _response("complete", "complete", [*OUTPUTS, "stage-manifest.json"])
+        return _response("complete", "complete", [*files, "stage-manifest.json"])
     except ContractError as error:
         if error.code in {"candidate_pages_incomplete", "candidate_block_location_invalid", "expected_inventory_location_invalid", "controlled_test_forbidden",
                           "candidate_input_kind_mismatch",
@@ -739,11 +811,17 @@ def load_review_stage(stage_manifest_path: Path) -> dict[str, Any]:
         request["second_candidate_stage_manifest_path"] = str(roles["second_candidate_stage_manifest"])
     if "risk_map" in roles:
         request["risk_map_path"] = str(roles["risk_map"])
+    if "page_review" in roles:
+        page_report = load_json(output_paths["page-review-report.json"])
+        page_input = next(item for item in record["inputs"] if item["role"] == "page_review")
+        request.update(page_review_path=str(roles["page_review"]),
+                       page_review_sha256=page_input["sha256"],
+                       page_review_reviewer_id=page_report["reviewer"]["id"])
     normalized = {**request,
                   "manifest_path": str(resolve_local_path(request["manifest_path"], require_exists=True)),
                   "candidate_stage_manifest_path": str(resolve_local_path(request["candidate_stage_manifest_path"], require_exists=True)),
                   "expected_inventory_path": str(resolve_local_path(request["expected_inventory_path"], require_exists=True))}
-    for key in ("second_candidate_stage_manifest_path", "risk_map_path"):
+    for key in ("second_candidate_stage_manifest_path", "risk_map_path", "page_review_path"):
         if key in request:
             normalized[key] = str(resolve_local_path(request[key], require_exists=True))
     if request_sha256(normalized) != record.get("request_sha256"):
@@ -753,13 +831,22 @@ def load_review_stage(stage_manifest_path: Path) -> dict[str, Any]:
     saved_inputs = record.get("inputs", [])
     if canonical_json(saved_inputs) != canonical_json(recomputed_inputs):
         raise ContractError("review_input_set_mismatch", "Recomputed review dependencies do not match the committed input list.")
-    for name, contents in recomputed_files.items():
-        if name not in output_paths or output_paths[name].read_bytes() != contents:
+    saved_files = {name: output_paths[name].read_bytes() for name in recomputed_files if name in output_paths}
+    if saved_files != recomputed_files:
+        # Older reviews reported extra chapter cards for inherited table cells.
+        # A historical stage can still be read if it exactly replays that rule.
+        _, legacy_files, legacy_inputs = _review(
+            request, job_manifest_path, registration, job, record["request_sha256"], include_ancestor_cells=False,
+        )
+        if legacy_files != saved_files or legacy_inputs != recomputed_inputs:
             raise ContractError("review_recomputation_mismatch", "Committed review output differs from recomputed coverage and cards.")
     report = load_json(output_paths["coverage-report.json"])
     cards = load_json(output_paths["cards.json"])
-    return {"verified": True, "manifest": record, "coverage_report": report, "cards": cards,
-            "output_paths": output_paths, "stage_dir": target}
+    result = {"verified": True, "manifest": record, "coverage_report": report, "cards": cards,
+              "output_paths": output_paths, "stage_dir": target}
+    if "page_review" in roles:
+        result["page_review"] = load_json(output_paths["page-review-report.json"])
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

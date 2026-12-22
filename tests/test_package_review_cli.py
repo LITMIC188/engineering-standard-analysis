@@ -702,13 +702,27 @@ class PackageReviewCliTests(unittest.TestCase):
             self.assertFalse((manifest.parent / "workflow-stages" / "accept-missing-proof").exists())
 
     def test_submit_records_one_verified_package_scope_hold_without_accepting(self) -> None:
+        self._assert_package_hold_history(received=False)
+
+    def test_received_bundle_hold_replays_and_appends_to_its_original_ledger(self) -> None:
+        self._assert_package_hold_history(received=True)
+
+    def _assert_package_hold_history(self, *, received: bool) -> None:
         # Keep generated job paths short and canonical on Windows.
         with tempfile.TemporaryDirectory(prefix="esa-pr-") as temporary:
             root = Path(temporary).resolve()
             from tests import test_review_vault_cli as review_vault_tests
 
             rv = review_vault_tests.ReviewVaultCliTests()
-            manifest, bundle_stage, policy_path, review_root = rv.prepare_bundle(root)
+            if received:
+                from tests.received_fixture import cli, make_received_fixture
+
+                render_request, paths = make_received_fixture(root)
+                cli("audit_bundle.py", "render-received", "--request", render_request)
+                manifest, bundle_stage = paths["manifest"], paths["stage"]
+                policy_path, review_root = paths["policy"], paths["vault"]
+            else:
+                manifest, bundle_stage, policy_path, review_root = rv.prepare_bundle(root)
             apply_request = rv.review_request(root, manifest, bundle_stage, policy_path, review_root,
                                               stage_id="review-apply", allow_write=True)
             code, applied = rv.controlled_invoke("apply", apply_request, review_root)

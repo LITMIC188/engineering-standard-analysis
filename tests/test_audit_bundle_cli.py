@@ -30,6 +30,44 @@ class AuditBundleCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["code"], "invalid_request_schema")
 
+    def test_evaluation_only_articles_are_rejected_before_bundle_staging(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from tests.evaluation_fixtures import prepare_evaluation_articles
+        from tests.test_sampling_cli import SamplingCliTests
+
+        with tempfile.TemporaryDirectory(prefix="esa-audit-evaluation-") as temporary:
+            root = Path(temporary)
+            evaluation = prepare_evaluation_articles(root)
+            manifest = evaluation["manifest"]
+            article_stage = evaluation["articles_stage_manifest_path"]
+            requirements_stage = evaluation["requirements_stage_manifest_path"]
+            article_report = json.loads((article_stage.parent / "translation-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(article_report["evaluation_only"])
+            self.assertEqual(article_report["source_status"], "source_pending_review")
+            self.assertFalse(article_report["pass_eligible"])
+            self.assertFalse(article_report["human_reviewed"])
+            advance_manifest = evaluation["source_advance_stage_manifest_path"]
+            source_advance = json.loads(advance_manifest.read_text(encoding="utf-8"))
+            review_stage = Path(next(item["path"] for item in source_advance["inputs"]
+                                     if item["role"] == "review_stage_manifest"))
+            sampling_response, sampling_dir = SamplingCliTests().invoke(
+                root, manifest, evaluation["candidate_stage_manifest_path"], review_stage,
+                "sample-evaluation-ordinary", requirements_stages=[requirements_stage])
+            self.assertEqual(sampling_response["status"], "complete")
+
+            request = root / "evaluation-bundle-request.json"
+            request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "evaluation-ordinary-bundle", "articles_stage_manifest_path": str(article_stage),
+                "requirements_stage_manifest_paths": [str(requirements_stage)],
+                "sampling_stage_manifest_path": str(sampling_dir / "stage-manifest.json"),
+                "allow_controlled_test": True}), encoding="utf-8")
+            result = self.invoke("render", "--request", str(request))
+
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout)["code"], "evaluation_only_rejected")
+            bundle_stage = manifest.parent / "workflow-stages" / "evaluation-ordinary-bundle"
+            self.assertFalse(bundle_stage.exists(), "Evaluation-only content must not create an ordinary bundle stage.")
+
     def prepare_bundle_inputs(self, root: Path, suffix: str = "", field_value: str = "", summary_value: str = "A synthetic source obligation.",
                               source_inputs: tuple[Path,Path,Path,Path] | None = None,
                               source_mode: str = "ready", source_advance_path: Path | None = None,

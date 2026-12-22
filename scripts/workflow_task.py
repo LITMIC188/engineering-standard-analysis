@@ -13,7 +13,7 @@ from typing import Any
 from job_contract import ContractError, canonical_json, hash_file, load_json, resolve_local_path
 from json_io import configure_utf8_output
 from workflow_contract import (WorkflowError, build_workflow_stage_record, commit_workflow_stage,
-    load_workflow_request, resolve_workflow_stage_directory, validate_current_quality_chain,
+    load_workflow_request, resolve_workflow_stage_directory, validate_current_quality_chain, validate_pending_review_scope,
     validate_workflow_document, validate_workflow_job, validate_workflow_stage)
 
 
@@ -28,17 +28,64 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def validate_evaluation_requirements_scope(path_value: str, job: dict[str, Any], quality: dict[str, Any],
+                                          block_ids: list[str], *, allow_controlled_test: bool) -> dict[str, Any]:
+    """Require typed engineering/safety evidence from a same-lineage pending requirements stage."""
+    from requirements_draft import load_requirements_stage
+
+    stage_path = resolve_local_path(path_value, require_exists=True)
+    loaded = load_requirements_stage(stage_path, allow_controlled_test=allow_controlled_test)
+    task_role = next((item["path"] for item in loaded["stage"]["manifest"]["inputs"]
+                      if item["role"] == "task_stage_manifest"), None)
+    if not task_role:
+        raise WorkflowError("evaluation_requirements_lineage", "Evaluation requirements stage must bind its exported source task.")
+    requirements_task_stage = validate_workflow_stage(Path(task_role), expected_stage_type="requirements_export",
+                                                       allow_controlled_test=allow_controlled_test)
+    requirements_task = load_workflow_request(requirements_task_stage["output_paths"]["task.json"], "requirements_draft_task")
+    expected_paths = (quality["advance_manifest_path"], quality["candidate_manifest_path"])
+    actual_paths = tuple(resolve_local_path(requirements_task[key], require_exists=True)
+                         for key in ("source_advance_manifest_path", "candidate_stage_manifest_path"))
+    if (requirements_task.get("source_mode") != "pending_review" or actual_paths != expected_paths
+            or requirements_task.get("job_id") != job["manifest"]["job_id"]
+            or requirements_task.get("source_sha256") != job["manifest"]["source_sha256"]
+            or not set(block_ids) <= set(requirements_task.get("block_ids", []))):
+        raise WorkflowError("evaluation_requirements_lineage", "Evaluation requires a pending requirements stage bound to the same source, advance, candidate, and selected blocks.")
+    selected_text = {block["block_id"]: block["original_text"] for block in quality["blocks"]}
+    requirement_text = {block["block_id"]: block["original_text"] for block in requirements_task.get("blocks", [])}
+    if any(requirement_text.get(block_id) != text for block_id, text in selected_text.items()):
+        raise WorkflowError("evaluation_requirements_lineage", "Selected source text differs from the bound pending requirements task.")
+    typed_blocks = {row.get("block_id") for row in loaded["requirements"].get("requirements", [])
+                    if row.get("risk_tier") in {"engineering", "safety_critical"}}
+    if not set(block_ids) <= typed_blocks:
+        raise WorkflowError("evaluation_risk_untyped", "Every evaluation block must be covered by an engineering or safety-critical requirement.")
+    dependencies = {"evaluation_requirements_stage_manifest": hash_file(stage_path),
+                    "evaluation_requirements_export_manifest": hash_file(Path(task_role))}
+    dependencies.update({f"evaluation_requirements_output:{name}": hash_file(output)
+                         for name, output in loaded["stage"]["output_paths"].items()})
+    return {"stage_manifest_path": stage_path, "task": requirements_task, "output_paths": loaded["stage"]["output_paths"],
+            "dependencies": dict(sorted(dependencies.items()))}
+
+
 def _export(request_path: Path) -> int:
     request = load_workflow_request(request_path, "workflow_export_request")
     job = validate_workflow_job(Path(request["manifest_path"]))
-    quality = validate_current_quality_chain(Path(request["manifest_path"]), Path(request["source_advance_manifest_path"]),
-        Path(request["candidate_stage_manifest_path"]), request["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
+    evaluation_only = request.get("evaluation_only", False)
+    if evaluation_only:
+        quality = validate_pending_review_scope(Path(request["manifest_path"]), Path(request["source_advance_manifest_path"]),
+            Path(request["candidate_stage_manifest_path"]), request["block_ids"],
+            allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
+        requirements = validate_evaluation_requirements_scope(request["requirements_stage_manifest_path"], job, quality,
+            request["block_ids"], allow_controlled_test=request["allow_controlled_test"])
+        quality["dependency_hashes"] = dict(sorted({**quality["dependency_hashes"], **requirements["dependencies"]}.items()))
+    else:
+        quality = validate_current_quality_chain(Path(request["manifest_path"]), Path(request["source_advance_manifest_path"]),
+            Path(request["candidate_stage_manifest_path"]), request["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
     if request["task_kind"] != "translation" or len(request["block_ids"]) != 1:
         raise WorkflowError("translation_scope_invalid", "A translation task must export exactly one primary source block.")
     blocks = quality["blocks"]
     by_id = {block["block_id"]: block for block in quality["candidate"]["blocks"]}
     contexts: list[dict[str, Any]] = []
-    if not set(request["context_block_ids"]) <= set(quality["draft"].get("ready_for_draft", [])):
+    if not evaluation_only and not set(request["context_block_ids"]) <= set(quality["draft"].get("ready_for_draft", [])):
         raise WorkflowError("context_block_not_ready", "Context blocks must also be in the current #6 ready_for_draft scope.")
     ordered_blocks = sorted(quality["candidate"]["blocks"], key=lambda block: (
         block.get("source", {}).get("pdf_page", 0), block.get("read_order", 0), block.get("block_id", "")))
@@ -66,6 +113,10 @@ def _export(request_path: Path) -> int:
         "execution_kind": quality["execution_kind"], "test_only": quality["test_only"],
         "manifest_path": str(job["manifest_path"]), "source_advance_manifest_path": str(quality["advance_manifest_path"]),
         "candidate_stage_manifest_path": str(quality["candidate_manifest_path"]), "allow_controlled_test": request["allow_controlled_test"]}
+    if evaluation_only:
+        task.update({"evaluation_only": True, "source_mode": "pending_review", "source_status": "source_pending_review",
+                     "pass_eligible": False, "human_reviewed": False,
+                     "requirements_stage_manifest_path": str(requirements["stage_manifest_path"])})
     task["request_sha256"] = _sha(canonical_json({key: value for key, value in task.items() if key not in {"request_sha256", "manifest_path", "source_advance_manifest_path", "candidate_stage_manifest_path", "allow_controlled_test"}}))
     validate_workflow_document(task, "workflow_task")
     stage_dir = resolve_workflow_stage_directory(job, request["stage_id"])
@@ -151,8 +202,16 @@ def _import(request_path: Path) -> int:
     task = load_json(stage_validation["output_paths"]["task.json"])
     if task.get("manifest_path") != str(job["manifest_path"]) or task.get("task_kind") != "translation":
         raise WorkflowError("task_job_mismatch", "Exported task is not bound to the requested job or translation kind.")
-    quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
-        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
+    if task.get("evaluation_only"):
+        quality = validate_pending_review_scope(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
+            Path(task["candidate_stage_manifest_path"]), task["block_ids"],
+            allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
+        requirements = validate_evaluation_requirements_scope(task["requirements_stage_manifest_path"], job, quality,
+            task["block_ids"], allow_controlled_test=request["allow_controlled_test"])
+        quality["dependency_hashes"] = dict(sorted({**quality["dependency_hashes"], **requirements["dependencies"]}.items()))
+    else:
+        quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
+            Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=request["allow_controlled_test"], consumer_stage="translation")
     current_blocks = {block.get("block_id"): block for block in quality["candidate"].get("blocks", []) if isinstance(block, dict)}
     current_context = [current_blocks.get(block.get("block_id")) for block in task.get("context_blocks", []) if isinstance(block, dict)]
     task_scope_hash = _sha(canonical_json({"blocks": task["blocks"], "context_blocks": task["context_blocks"],
@@ -185,15 +244,26 @@ def _import(request_path: Path) -> int:
         "execution_kind": result["producer"]["execution_kind"],
         "evidence_kind": "test_only" if result["producer"]["execution_kind"] == "controlled_test" else "actual",
         "test_only": bool(task["test_only"] or result["producer"]["execution_kind"] == "controlled_test"), "human_reviewed": False}
+    if task.get("evaluation_only"):
+        translation.update({"evaluation_only": True, "source_mode": "pending_review",
+            "source_status": "source_pending_review", "pass_eligible": False,
+            "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]})
     report = {"schema_version": "1.0", "task_id": task["task_id"], "attempt_id": request["attempt_id"],
         "status": "imported", "execution_evidence_status": "record_bound_not_authenticated",
         "evidence_kind": "test_only" if result["producer"]["execution_kind"] == "controlled_test" else "actual",
         "test_only": bool(task["test_only"] or result["producer"]["execution_kind"] == "controlled_test"), "human_reviewed": False}
+    if task.get("evaluation_only"):
+        report.update({"evaluation_only": True, "source_status": "source_pending_review", "pass_eligible": False,
+                       "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]})
     validate_workflow_document(translation, "workflow_translation_draft")
     validate_workflow_document(report, "workflow_import_report")
     result_doc = {"schema_version": "1.0", "task_id": task["task_id"], "attempt_id": request["attempt_id"],
         "task_stage_manifest_path": str(Path(request["task_stage_manifest_path"]).resolve()),
         "result": result, "trace_refs": result["evidence_refs"]}
+    if task.get("evaluation_only"):
+        result_doc.update({"evaluation_only": True, "source_status": "source_pending_review",
+            "pass_eligible": False, "human_reviewed": False,
+            "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]})
     validate_workflow_document(result_doc, "workflow_imported_result")
     attempt_dir = resolve_workflow_stage_directory(job, request["stage_id"])
     # Attempts are immutable: the task_id has at most one committed import.
@@ -202,7 +272,8 @@ def _import(request_path: Path) -> int:
         if prior.get("task_id") == task["task_id"]:
             prior_stage = validate_workflow_stage(sibling.parent / "stage-manifest.json", expected_stage_type="task_import",
                 allow_controlled_test=request["allow_controlled_test"])
-            load_translation_stage(sibling.parent / "stage-manifest.json", allow_controlled_test=request["allow_controlled_test"])
+            load_translation_stage(sibling.parent / "stage-manifest.json", allow_controlled_test=request["allow_controlled_test"],
+                                  allow_evaluation_only=bool(task.get("evaluation_only")))
             if prior_stage["output_paths"]["result.json"].read_bytes() == canonical_json(result_doc) and prior.get("attempt_id") == request["attempt_id"]:
                 return _response("complete", "idempotent", ["result.json", "import-report.json", "translation-draft.json", "stage-manifest.json"])
             raise WorkflowError("attempt_conflict", "This task already has an import; export a new task for another attempt.")
@@ -222,7 +293,7 @@ def _import(request_path: Path) -> int:
 
 
 def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False,
-                          quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
+                          quality_purpose: str = "ordinary_consume", allow_evaluation_only: bool = False) -> dict[str, Any]:
     """Validate an imported translation and its live source/task/trace lineage for downstream consumers."""
     stage = validate_workflow_stage(stage_manifest_path, expected_stage_type="task_import",
                                     allow_controlled_test=allow_controlled_test)
@@ -242,11 +313,28 @@ def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: 
     task_stage = validate_workflow_stage(Path(task_manifest_value), expected_stage_type="task_export",
         allow_controlled_test=allow_controlled_test)
     task = load_workflow_request(task_stage["output_paths"]["task.json"], "workflow_task")
+    if task.get("evaluation_only") and not allow_evaluation_only:
+        raise WorkflowError("evaluation_only_rejected", "Evaluation-only translations are available only to evaluation consumers.")
     if task["task_id"] != result_doc["task_id"]:
         raise WorkflowError("task_lineage_invalid", "Imported translation task id differs from its committed export.")
-    quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
-        Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=allow_controlled_test,
-        consumer_stage="translation", quality_purpose=quality_purpose)
+    expected_result_markers = ({"evaluation_only": True, "source_status": "source_pending_review",
+        "pass_eligible": False, "human_reviewed": False,
+        "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]} if task.get("evaluation_only") else {})
+    if any(result_doc.get(key) != value for key, value in expected_result_markers.items()) or (
+            not task.get("evaluation_only") and any(key in result_doc for key in
+                ("evaluation_only", "source_status", "pass_eligible", "requirements_stage_manifest_path"))):
+        raise WorkflowError("evaluation_lineage_mismatch", "Imported translation result does not preserve evaluation restrictions.")
+    if task.get("evaluation_only"):
+        quality = validate_pending_review_scope(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
+            Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=allow_controlled_test,
+            quality_purpose=quality_purpose, consumer_stage="translation")
+        requirements = validate_evaluation_requirements_scope(task["requirements_stage_manifest_path"], stage["job"], quality,
+            task["block_ids"], allow_controlled_test=allow_controlled_test)
+        quality["dependency_hashes"] = dict(sorted({**quality["dependency_hashes"], **requirements["dependencies"]}.items()))
+    else:
+        quality = validate_current_quality_chain(Path(task["manifest_path"]), Path(task["source_advance_manifest_path"]),
+            Path(task["candidate_stage_manifest_path"]), task["block_ids"], allow_controlled_test=allow_controlled_test,
+            consumer_stage="translation", quality_purpose=quality_purpose)
     current_blocks = {block.get("block_id"): block for block in quality["candidate"].get("blocks", []) if isinstance(block, dict)}
     current_context = [current_blocks.get(block.get("block_id")) for block in task.get("context_blocks", []) if isinstance(block, dict)]
     scope_hash = _sha(canonical_json({"blocks": task["blocks"], "context_blocks": task["context_blocks"],
@@ -272,10 +360,17 @@ def load_translation_stage(stage_manifest_path: Path, *, allow_controlled_test: 
         "execution_kind": source_result["producer"]["execution_kind"],
         "evidence_kind": "test_only" if source_result["producer"]["execution_kind"] == "controlled_test" else "actual",
         "test_only": bool(task["test_only"] or source_result["producer"]["execution_kind"] == "controlled_test"), "human_reviewed": False}
+    if task.get("evaluation_only"):
+        expected_translation.update({"evaluation_only": True, "source_mode": "pending_review",
+            "source_status": "source_pending_review", "pass_eligible": False,
+            "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]})
     expected_report = {"schema_version": "1.0", "task_id": task["task_id"], "attempt_id": result_doc["attempt_id"],
         "status": "imported", "execution_evidence_status": "record_bound_not_authenticated",
         "evidence_kind": "test_only" if source_result["producer"]["execution_kind"] == "controlled_test" else "actual",
         "test_only": bool(task["test_only"] or source_result["producer"]["execution_kind"] == "controlled_test"), "human_reviewed": False}
+    if task.get("evaluation_only"):
+        expected_report.update({"evaluation_only": True, "source_status": "source_pending_review", "pass_eligible": False,
+                                "requirements_stage_manifest_path": task["requirements_stage_manifest_path"]})
     if translation_doc != expected_translation or report != expected_report:
         raise WorkflowError("translation_recomputation_mismatch", "Saved translation or import report does not match its validated result and source block.")
     if quality_purpose == "ordinary_consume":

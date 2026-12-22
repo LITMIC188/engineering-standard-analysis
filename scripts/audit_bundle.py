@@ -650,6 +650,9 @@ def render(request_path: Path) -> int:
 def load_bundle_stage(stage_manifest_path: Path, *, allow_controlled_test: bool = False) -> dict[str, Any]:
     """Revalidate every bound source stage and recompute all staged note bytes."""
     stage_path=resolve_local_path(str(stage_manifest_path),require_exists=True)
+    if load_json(stage_path).get("stage_type") == "received_audit_bundle":
+        from received_bundle import load_received_bundle
+        return load_received_bundle(stage_path, allow_controlled_test=allow_controlled_test)
     manifest_path=resolve_local_path(str(stage_path.parent.parent.parent/"manifest.json"),require_exists=True)
     try:
         from quality_control import assert_quality_consumable as quality_gate
@@ -738,12 +741,19 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     render_cmd = sub.add_parser("render")
     render_cmd.add_argument("--request", required=True, type=Path)
+    received_cmd = sub.add_parser("render-received", help="Stage a previously received, frozen delivery for review")
+    received_cmd.add_argument("--request", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         request=resolve_local_path(str(args.request if args.request.is_absolute() else Path.cwd()/args.request),require_exists=True)
+        if args.command == "render-received":
+            received = load_workflow_request(request, "received_bundle_request")
+            from received_bundle import render_received_bundle
+            created, files = render_received_bundle(received)
+            return _say("complete", "rendered" if created else "idempotent", files)
         return render(request)
     except WorkflowError as error:
-        if error.code in {"control_chain_invalid","control_chain_unsupported","controlled_test_forbidden"}:
+        if error.code in {"control_chain_invalid","control_chain_unsupported","controlled_test_forbidden","quality_paused"}:
             return _say("blocked",error.code,message="Resolve quality control or evidence blockers before staging.")
         return _say("conflict" if "conflict" in error.code or "mismatch" in error.code or "duplicate" in error.code else "rejected",error.code)
     except ContractError as error:

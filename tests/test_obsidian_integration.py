@@ -51,6 +51,7 @@ class ObsidianAdapterTests(unittest.TestCase):
             self.assertTrue(r["result"]["ok"]);self.assertEqual(r["result"]["details"]["rendered_count"],3)
             note=(out/"Synthetic/Job/04_要求/R-1.md").read_text(encoding="utf-8")
             self.assertIn("Synthetic title",note);self.assertIn('"esa_requirement_id": "R-1"',note)
+            self.assertIn("源语全文：[[Synthetic/Job/01_原文|01_原文]]",note)
             self.assertNotIn("# X.1 X.1",note)
             base=(out/"Synthetic/Job/标准要求总览.base").read_text(encoding="utf-8")
             base_obj=json.loads(base)

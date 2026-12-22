@@ -60,6 +60,14 @@ python -X utf8 scripts/esa.py audit-test-plan --clauses run/prepared-001/clauses
 python -X utf8 scripts/esa.py full-analysis --clauses run/prepared-001/clauses.json --annotations run/annotations.json --out run/analysis-001
 ```
 
+扫描 PDF 已通过来源冻结时，可显式交付来源证据包：
+
+```powershell
+python -X utf8 scripts/esa.py full-analysis --clauses run/prepared-001/clauses.json --annotations run/annotations.json --source-verification run/prepared-001/source-verification.json --out run/analysis-001
+```
+
+`--source-verification` 接受 [Verified source package 1.0](../docs/specs/verified-analysis-1.0.md)。消费者重新执行 OCR/source 验证并核对快照、源文件、条款、文章、标题登记和逐页图像绑定；只提供 `source_checked` 状态不能通过。省略此参数仍使用本地解析器路径。来源核验通过不等于要求已获专业批准；建模和完整性缺口仍保留原状态。
+
 此命令不伪造方案，也不生成未执行的实验审查。
 
 ```powershell

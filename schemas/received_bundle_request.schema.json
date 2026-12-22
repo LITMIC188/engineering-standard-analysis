@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "stage_id", "manifest_path", "history_stage_manifest_path",
+    "evidence_root", "review_vault_root", "scope_manifest_path", "receipt_path",
+    "locator_report_path", "requirements_path", "clauses_path", "allow_controlled_test"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+    "manifest_path": {"$ref": "#/$defs/path"},
+    "history_stage_manifest_path": {"$ref": "#/$defs/path"},
+    "evidence_root": {"$ref": "#/$defs/path"},
+    "review_vault_root": {"$ref": "#/$defs/path"},
+    "scope_manifest_path": {"$ref": "#/$defs/path"},
+    "receipt_path": {"$ref": "#/$defs/path"},
+    "locator_report_path": {"$ref": "#/$defs/path"},
+    "requirements_path": {"$ref": "#/$defs/path"},
+    "clauses_path": {"$ref": "#/$defs/path"},
+    "allow_controlled_test": {"type": "boolean"}
+  },
+  "$defs": {"path": {"type": "string", "minLength": 1}}
+}

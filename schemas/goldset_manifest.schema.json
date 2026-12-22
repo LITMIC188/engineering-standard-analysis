@@ -2,7 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
   "required": ["schema_version", "human_confirmed", "test_only", "samples_sha256", "answers_sha256", "sample_count", "input_kind", "execution_kind", "source_execution_kind", "model_execution_kind", "requirements_execution_kind", "requirements_source_execution_kind", "requirements_model_execution_kind", "requirements_evidence_kind", "evidence_kind", "source_mode", "producer", "source_sha256"],
   "properties": {
-    "schema_version": {"const": "1.0"}, "human_confirmed": {"type": "boolean"}, "test_only": {"type": "boolean"},
+    "candidate_scan_policy": {"enum": ["legacy_v1", "ocr_risk_v2", "coverage_v3", "coverage_v4", "coverage_v5", "coverage_v6"]},
+    "evaluation_only": {"const": true}, "source_status": {"const": "source_pending_review"}, "pass_eligible": {"const": false}, "human_reviewed": {"const": false}, "schema_version": {"const": "1.0"}, "human_confirmed": {"type": "boolean"}, "test_only": {"type": "boolean"},
     "samples_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "answers_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "sample_count": {"type": "integer", "minimum": 1}, "input_kind": {"enum": ["synthetic", "user_provided"]},
     "execution_kind": {"enum": ["actual_local", "controlled_test"]}, "source_execution_kind": {"enum": ["actual_local", "controlled_test"]},
@@ -15,5 +16,5 @@
     "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "producer": {"type": "object", "required": ["execution_kind", "model", "effort", "task_ref"], "properties": {
       "execution_kind": {"enum": ["codex_task", "controlled_test"]}, "model": {"type": "string"}, "effort": {"type": "string"}, "task_ref": {"type": "string"}}}
-  }
+  }, "allOf": [{"if":{"properties":{"evaluation_only":{"const":true}},"required":["evaluation_only"]},"then":{"required":["source_status","pass_eligible","human_reviewed"]}}]
 }

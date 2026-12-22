@@ -11,6 +11,8 @@
     "source_advance_manifest_path": {"type": "string", "minLength": 1},
     "translation_stage_manifest_paths": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
     "expected_block_ids": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
-    "allow_controlled_test": {"type": "boolean"}
-  }
+    "allow_controlled_test": {"type": "boolean"}, "evaluation_only": {"type": "boolean"},
+    "requirements_stage_manifest_path": {"type": "string", "minLength": 1}
+  },
+  "allOf": [{"if": {"properties": {"evaluation_only": {"const": true}}, "required": ["evaluation_only"]}, "then": {"required": ["requirements_stage_manifest_path"]}}]
 }

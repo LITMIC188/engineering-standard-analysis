@@ -8,6 +8,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 DIMENSIONS = ('test_item','method','sequence','conditions','sample','equipment',
               'calibration','preconditioning','environment','measurement','duration',
@@ -31,7 +32,11 @@ def review_ok(record):
 
 def extract_source_inventory(clauses, validated=False):
     blocks=clauses.get('blocks',[]) if isinstance(clauses,dict) else []
-    sections={}; annexes={}; tables={}; figures={}; refs={}
+    sections: dict[str, dict[str, Any]] = {}
+    annexes: dict[str, dict[str, Any]] = {}
+    tables: dict[str, dict[str, Any]] = {}
+    figures: dict[str, dict[str, Any]] = {}
+    refs: dict[str, dict[str, Any]] = {}
     for block in blocks:
         text=block.get('original_text','')
         src=block.get('source',{})
@@ -51,9 +56,9 @@ def extract_source_inventory(clauses, validated=False):
             for match in re.finditer(r'^\s*\[([A-Z][A-Z0-9._-]*)\]',text,re.I|re.M):
                 ident=match.group(1).upper(); refs.setdefault(ident,{'id':ident,'block_id':block.get('block_id'),'source':src})
         if block.get('kind') in ('table','figure'):
-            match=re.search(r'\b(table|fig(?:ure)?)\s+([A-Z0-9][A-Z0-9.-]*)',text,re.I)
-            if match:
-                dest=tables if match.group(1).lower()=='table' else figures; ident=match.group(2).rstrip('.,:)').upper()
+            object_match=re.search(r'\b(table|fig(?:ure)?)\s+([A-Z0-9][A-Z0-9.-]*)',text,re.I)
+            if object_match:
+                dest=tables if object_match.group(1).lower()=='table' else figures; ident=object_match.group(2).rstrip('.,:)').upper()
                 dest.setdefault(ident,{'id':ident,'block_id':block.get('block_id'),'source':src})
     source=clauses.get('source',{}) if isinstance(clauses,dict) else {}
     return {'validated':validated,'standard_id':clauses.get('standard_id') if isinstance(clauses,dict) else None,
@@ -76,7 +81,7 @@ def inventory_from_document(clauses, document):
 
 def modeled_page_coverage(clauses, document):
     """Require each nonblank extracted page to be represented exactly by verified spans."""
-    by_page={}
+    by_page: dict[str, list[str]] = {}
     for block in clauses.get('blocks',[]):
         spans=block.get('spans') or [{'source':block.get('source',{}),'quote':block.get('original_text','')}]
         for span in spans:
@@ -171,7 +176,7 @@ def canonical_span(locator, quote, sources, sequence=1):
     matches=[s for s in sources if s.get('source',{}).get('locator')==locator and quote and quote in s.get('quote','')]
     if len(matches)!=1: raise ValueError('untraceable source span')
     real=matches[0]['source']
-    supplied=next((s for s in sources if s.get('source',{}).get('locator')==locator),{})
+    supplied: dict[str, Any] = next((s for s in sources if s.get('source',{}).get('locator')==locator), {})
     src=supplied.get('source',{})
     for key in ('file','sha256','pdf_page','page_kind','locator'):
         if key in src and src[key]!=real.get(key): raise ValueError('source span provenance mismatch: '+key)
@@ -216,7 +221,7 @@ def verify_plan_field_spans(fields, root_spans, document):
 def prepare(source, out, standard_id, edition, language):
     from local_parser import extract_document
     document = extract_document(source)
-    blocks=[]
+    blocks: list[dict[str, Any]] = []
     for page in document['pages']:
         # Whole page/section candidates preserve tables; clause splitting needs review.
         if not page['text'].strip(): continue
@@ -400,11 +405,14 @@ def audit(requirements,plan):
     for test in plan['tests']:
         if not isinstance(test.get('requirement_ids',[]),list) or set(test.get('requirement_ids',[]))-req_ids:
             raise ValueError('unknown plan requirement mapping')
-    rows=[]; reverse=[]; cov=global_coverage({},requirements)
+    rows: list[dict[str, Any]] = []
+    reverse: list[dict[str, Any]] = []
+    cov=global_coverage({},requirements)
     verified_refs={(r['file'],r['sha256']) for r in cov['verified_references']}
     for req in requirements['requirements']:
         rid=req['requirement_id']; mapped=[t for t in plan['tests'] if rid in t.get('requirement_ids',[])]
-        units=[[t] for t in mapped]; groups={}
+        units=[[t] for t in mapped]
+        groups: dict[tuple[str | None, ...], list[dict[str, Any]]] = {}
         for test in mapped:
             key=tuple(test.get(k) for k in ('protocol_id','phase','sample_group','combination_group'))
             if all(isinstance(v,str) and v.strip() for v in key): groups.setdefault(key,[]).append(test)
@@ -556,20 +564,32 @@ def run(clauses_path,annotations_path,plan_path,plan_annotations_path,out,transl
     csv_out(out/'traceability.csv',trace,['requirement_id','standard_source','design_id','design_input','test_ids','evidence','evidence_status'])
     return manifest
 
-def full_analysis(clauses_path,annotations_path,out):
+def full_analysis(clauses_path,annotations_path,out,source_verification_path=None):
     out=Path(out)
     if out.exists():raise ValueError('output already exists; choose a new job directory')
-    clauses=read(clauses_path);document=verify_clauses(clauses)
+    clauses=read(clauses_path)
+    source_verification=None
+    if source_verification_path:
+        from verified_analysis import verify_source_package
+        document,source_verification=verify_source_package(source_verification_path,clauses_path)
+    else:
+        document=verify_clauses(clauses)
     requirements=build_requirements(clauses,read(annotations_path),document)
     requirements['source_complete']=requirements['source_complete'] and document['complete'] and not document.get('warnings') and requirements['source_page_coverage'].get('complete') is True
     out.mkdir(parents=True)
     write(out/'clauses.json',clauses);write(out/'requirements.json',requirements)
-    write(out/'manifest.json',{'schema_version':'2.0','skill_version':'2.4','mode':'full-analysis',
+    manifest={'schema_version':'2.0','skill_version':'2.4','mode':'full-analysis',
         'standard_id':clauses['standard_id'],'edition':clauses['edition'],'network_used':False,
         'sources':[{'file':document['file'],'sha256':document['sha256'],'parser':document['parser']}],
         'inputs':[{'file':str(Path(p).resolve()),'sha256':digest(p)} for p in (clauses_path,annotations_path)],
         'source_complete':requirements['source_complete'],'modeled_source_complete':requirements['source_page_coverage'].get('complete') is True,'coverage':global_coverage(clauses,requirements),
-        'warnings':document['warnings'],'disclaimer':DISCLAIMER})
+        'warnings':document['warnings'],'disclaimer':DISCLAIMER}
+    if source_verification is not None:
+        manifest['source_verification']=source_verification
+        manifest['inputs'].append({'file':source_verification['package_path'],'sha256':source_verification['package_sha256']})
+        manifest['inputs'].extend({'file':d['path'],'sha256':d['sha256']} for d in source_verification['dependencies'])
+        manifest['inputs']=list({(item['file'],item['sha256']):item for item in manifest['inputs']}.values())
+    write(out/'manifest.json',manifest)
     csv_out(out/'requirements-matrix.csv',requirements['requirements'],['requirement_id','clause_id','summary','requirement_level','applicability','source','source_spans','fields','source_verified','review_status'])
     csv_out(out/'review_queue.csv',[{'id':r['requirement_id'],'status':r['review_status'],
         'issue':'待人工确认来源、条款类型、参数和适用性','action':'原页/规范性引用/工程解释复核'}
@@ -612,7 +632,8 @@ def compare(old,new,out,mapping_path=None):
 
 def corpus_query(paths,text,out):
     if Path(out).exists():raise ValueError('query output exists')
-    matches=[];coverage=[]
+    matches: list[dict[str, Any]] = []
+    coverage: list[dict[str, Any]] = []
     for path in paths:
         clauses=read(path);document=verify_clauses(clauses)
         coverage.append({'file':document['file'],'sha256':document['sha256'],
@@ -632,6 +653,7 @@ def main():
     p.add_argument('--translations');p.add_argument('--design')
     p=sub.add_parser('full-analysis')
     for name in ('clauses','annotations','out'):p.add_argument('--'+name,required=True)
+    p.add_argument('--source-verification',help='JSON package binding OCR extraction and frozen source evidence')
     p=sub.add_parser('study');p.add_argument('--requirements',required=True);p.add_argument('--out',required=True)
     p=sub.add_parser('compare');p.add_argument('--old',required=True);p.add_argument('--new',required=True);p.add_argument('--out',required=True);p.add_argument('--mapping')
     p=sub.add_parser('query');p.add_argument('--clauses',required=True);p.add_argument('--text',required=True)
@@ -642,7 +664,7 @@ def main():
             if Path(args.out).exists():raise ValueError('prepare output exists')
             prepare(args.source,args.out,args.standard_id,args.edition,args.language)
         elif args.mode=='audit-test-plan':run(args.clauses,args.annotations,args.plan,args.plan_annotations,args.out,args.translations,args.design)
-        elif args.mode=='full-analysis':full_analysis(args.clauses,args.annotations,args.out)
+        elif args.mode=='full-analysis':full_analysis(args.clauses,args.annotations,args.out,args.source_verification)
         elif args.mode=='study':print(json.dumps({'approved_count':export_study(read(args.requirements),args.out)}))
         elif args.mode=='compare':compare(args.old,args.new,args.out,args.mapping)
         elif args.mode=='corpus-query':corpus_query(args.clauses,args.text,args.out)

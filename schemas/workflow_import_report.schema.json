@@ -1,5 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": false,
   "required": ["schema_version", "task_id", "attempt_id", "status", "execution_evidence_status", "evidence_kind", "test_only", "human_reviewed"],
-  "properties": {"schema_version": {"const": "1.0"}, "task_id": {"type": "string"}, "attempt_id": {"type": "string"}, "status": {"const": "imported"}, "execution_evidence_status": {"const": "record_bound_not_authenticated"}, "evidence_kind": {"enum": ["actual", "test_only"]}, "test_only": {"type": "boolean"}, "human_reviewed": {"const": false}}
+  "properties": {"schema_version": {"const": "1.0"}, "task_id": {"type": "string"}, "attempt_id": {"type": "string"}, "status": {"const": "imported"}, "execution_evidence_status": {"const": "record_bound_not_authenticated"}, "evidence_kind": {"enum": ["actual", "test_only"]}, "test_only": {"type": "boolean"}, "human_reviewed": {"const": false}, "evaluation_only": {"type": "boolean"}, "source_status": {"const": "source_pending_review"}, "pass_eligible": {"const": false}, "requirements_stage_manifest_path": {"type": "string", "minLength": 1}}
 }

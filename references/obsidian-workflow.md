@@ -59,3 +59,9 @@ SOURCE_NOT_VERIFIED：源/底稿变化、关键审核未闭环；PATH_OUTSIDE_VA
 ### 实施约束
 
 记录元数据和哈希，不写正文到日志。YAML 静态解析及合成 CLI mock 只证明文件和异常处理，不能代替真实 Obsidian Reading View/Bases UI 的验收。真实 UI 验收在已授权目标 Vault 中实际打开、筛选和回读后另行登记；未执行明确标 pending。
+
+## Frozen source spans in native requirements notes
+
+B-接口-02 continues to use its legacy single-block `block_id` + `quote` contract unless every requirement row explicitly opts into `source_binding_mode: frozen_block_spans_v1`. In that mode, each ordered span binds an exact quote and 0-based `[start, end)` codepoint range to a genuine frozen clauses block, source locator and actual clause. Cross-clause source fragments are allowed only when the span names the clause recorded on that frozen block. The requirement row binds to the first span, while `heading_id` resolves to the actual frozen heading for the primary clause.
+
+The renderer prints each span's physical page, block, clause, and quote, along with existing engineering notes and reference closure states. Pending references remain pending. The mode accepts only draft or blocked requirement statuses; it does not change global `source_complete`, create review evidence, or promote approval. The existing source/article/clauses/registry hash gates remain in force. See [frozen source span contract](../docs/specs/obsidian-frozen-spans-1.0.md).

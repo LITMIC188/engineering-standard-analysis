@@ -18,7 +18,13 @@ def _current_rules_manifest(stage_kind:str)->dict[str,Any]:
   "validate_translation":Path(__file__).resolve().parent/"validate_translation.py","source_contract":Path(__file__).resolve().parent/"source_contract.py",
   "source_advance":Path(__file__).resolve().parent/"source_advance.py"}
  if stage_kind=="translation": paths.update({"draft_articles":Path(__file__).resolve().parent/"draft_articles.py","workflow_task":Path(__file__).resolve().parent/"workflow_task.py"})
- else: paths.update({"source_text":Path(__file__).resolve().parent/"source_text.py","source_review":Path(__file__).resolve().parent/"source_review.py"})
+ else:
+  schema_dir=Path(__file__).resolve().parent.parent/"schemas"
+  paths.update({"source_text":Path(__file__).resolve().parent/"source_text.py","source_review":Path(__file__).resolve().parent/"source_review.py",
+   "source_revision":Path(__file__).resolve().parent/"source_revision.py",
+   "source_revision_corrections_schema":schema_dir/"source_revision_corrections.schema.json",
+   "source_revision_import_request_schema":schema_dir/"source_revision_import_request.schema.json",
+   "source_revision_validate_request_schema":schema_dir/"source_revision_validate_request.schema.json"})
  components=[{"name":name,"sha256":hash_file(path)} for name,path in sorted(paths.items())]
  return {"schema_version":"1.0","components":components,"aggregate_sha256":_hash(components)}
 def _safe_event_id(value:str)->bool:
@@ -123,8 +129,18 @@ def _load_chain(job:dict[str,Any], *, allow_writer_lock:bool=False)->list[dict[s
     if accepted.get("kind")=="source_candidate":
      from source_contract import validate_stage
      accepted_stage=validate_stage(Path(accepted["manifest_path"]))
+     accepted_type=accepted_stage["manifest"].get("stage_type")
+     if accepted_type=="source_revision":
+      from source_revision import load_revision_stage
+      accepted_stage=load_revision_stage(Path(accepted["manifest_path"]),allow_controlled_test=True)
+      revision_report=load_json(accepted_stage["output_paths"]["revision-report.json"])
+      pause_targets={resolve_local_path(prior["target_stage_manifest_path"],require_exists=True)
+        for ref in refs if (prior:=prior_by_id.get(ref["event_id"])) is not None}
+      if (len(pause_targets)!=1 or revision_report.get("base_stage_manifest_path")!=str(next(iter(pause_targets)))
+          or revision_report.get("base_stage_manifest_sha256")!=hash_file(next(iter(pause_targets)))):
+       raise WorkflowError("control_chain_invalid","Accepted source revision is not based on the exact resolved pause target.")
      candidate_path=accepted_stage["output_paths"].get("candidates.json")
-     if (accepted_stage["manifest"].get("stage_type") not in {"source_text","source_ocr"} or
+     if (accepted_type not in {"source_text","source_ocr","source_revision"} or
          hash_file(Path(accepted["manifest_path"]))!=accepted["manifest_sha256"] or not candidate_path or
          hash_file(candidate_path)!=accepted["candidates_sha256"] or accepted_stage["manifest"].get("source_sha256")!=event["source_sha256"]):
       raise WorkflowError("control_chain_invalid","Accepted source revision no longer validates against its original typed PDF identity.")
@@ -192,7 +208,7 @@ def _validate_stage_kind_target(stage_kind:str,path:Path,record:dict[str,Any])->
  is_source=path.parent.parent.name=="source-stages"
  is_workflow=path.parent.parent.name=="workflow-stages"
  if stage_kind=="source":
-  if not is_source or record.get("stage_type") not in {"source_text","source_ocr","source_review","source_advance"}:
+  if not is_source or record.get("stage_type") not in {"source_text","source_ocr","source_revision","source_review","source_advance"}:
    raise WorkflowError("quality_event_scope_mismatch","Source findings must bind a registered source-processing stage.")
  elif stage_kind in {"translation","requirements","semantic"}:
   if not is_workflow or record.get("stage_type") not in {"draft_articles","requirements_import","semantic_import","historical_import"}:
@@ -409,26 +425,73 @@ def _recheck(path:Path, *, prior_events:list[dict[str,Any]]|None=None)->int:
   if req["stage_kind"]=="source":
    from source_contract import validate_stage
    source_candidate_stage=validate_stage(revision_path)
-   if source_candidate_stage["manifest"].get("stage_type") not in {"source_text","source_ocr"}:
-    raise WorkflowError("revision_candidate_invalid","Source revision must be a committed source_text or source_ocr candidate stage.")
+   candidate_stage_type=source_candidate_stage["manifest"].get("stage_type")
+   if candidate_stage_type not in {"source_text","source_ocr","source_revision"}:
+    raise WorkflowError("revision_candidate_invalid","Source revision must be a committed source_text, source_ocr, or source_revision candidate stage.")
+   revision_report=None
+   if candidate_stage_type=="source_revision":
+    from source_revision import load_revision_stage
+    source_candidate_stage=load_revision_stage(revision_path,allow_controlled_test=req["allow_controlled_test"])
+    revision_report=load_json(source_candidate_stage["output_paths"]["revision-report.json"])
+    if revision_report is None: raise WorkflowError("revision_candidate_invalid","Source revision report is missing.")
    revision_doc=load_json(source_candidate_stage["output_paths"]["candidates.json"])
    assert revision_doc is not None
    if any(revision_doc.get(key)!=registration.get(key) for key in ("job_id","input_identity","standard_id","edition")) or revision_doc.get("source",{}).get("sha256")!=registration.get("source_sha256"):
     raise WorkflowError("revision_identity_mismatch","Source revision belongs to a different registered job, edition, or PDF.")
    page_count=registration.get("physical_pages"); pages=revision_doc.get("pages",[]); blocks=revision_doc.get("blocks",[])
+   revision_document=revision_doc
+   if revision_document is None: raise WorkflowError("revision_candidate_invalid","Source revision candidate document is missing.")
    if len(pages)!=page_count or [item.get("pdf_page") for item in pages]!=list(range(1,page_count+1)):
     raise WorkflowError("revision_scope_mismatch","Source revision must cover every registered physical page in order.")
    block_by_id={item.get("block_id"):item for item in blocks}
    if not blocks or len(block_by_id)!=len(blocks) or any(not item.get("original_text","").strip() or item.get("source",{}).get("sha256")!=registration["source_sha256"] for item in blocks):
     raise WorkflowError("revision_scope_mismatch","Source revision requires unique, non-empty typed blocks bound to the registered PDF.")
-   original_target=resolve_local_path(active[req["pause_event_ids"][0]]["target_stage_manifest_path"],require_exists=True)
+   if candidate_stage_type=="source_revision":
+    pause_targets={resolve_local_path(active[event_id]["target_stage_manifest_path"],require_exists=True) for event_id in req["pause_event_ids"]}
+    if len(pause_targets)!=1:
+     raise WorkflowError("revision_scope_mismatch","A source revision can resolve pauses bound to one exact target stage.")
+    original_target=next(iter(pause_targets))
+   else:
+    original_target=resolve_local_path(active[req["pause_event_ids"][0]]["target_stage_manifest_path"],require_exists=True)
    original_stage=validate_stage(original_target)
    original_doc=load_json(original_stage["output_paths"]["candidates.json"])
    old_pages=[(page.get("pdf_page"),page.get("block_ids")) for page in original_doc.get("pages",[])]
    new_pages=[(page.get("pdf_page"),page.get("block_ids")) for page in pages]
    old_blocks={item.get("block_id"):item.get("source",{}).get("pdf_page") for item in original_doc.get("blocks",[])}
    new_blocks={item.get("block_id"):item.get("source",{}).get("pdf_page") for item in blocks}
-   if old_pages!=new_pages or old_blocks!=new_blocks:
+   if candidate_stage_type=="source_revision":
+    revision_report_document=revision_report
+    if revision_report_document is None: raise WorkflowError("revision_candidate_invalid","Source revision report is missing.")
+    if (revision_report_document.get("base_stage_manifest_path")!=str(original_target)
+        or revision_report_document.get("base_stage_manifest_sha256")!=hash_file(original_target)):
+     raise WorkflowError("revision_scope_mismatch","Source revision must descend from the exact currently paused target stage.")
+    old_by_id={item.get("block_id"):item for item in original_doc.get("blocks",[])}
+    new_by_id={item.get("block_id"):item for item in blocks}
+    retained={item.get("block_id") for item in revision_report_document.get("retained_blocks",[]) if isinstance(item,dict)}
+    old_to_new_rows=revision_report_document.get("old_to_new_blocks",[])
+    correction_rows=revision_report_document.get("corrections",[])
+    old_to_new={item.get("old_block_id"):item.get("new_block_ids") for item in old_to_new_rows if isinstance(item,dict)}
+    correction_by_new={item.get("new_block_id"):item for item in correction_rows if isinstance(item,dict)}
+    page_meta=lambda rows:[{key:value for key,value in page.items() if key not in {"block_ids"}} for page in rows]
+    valid_lineage=(page_meta(original_doc.get("pages",[]))==page_meta(pages)
+      and original_doc.get("source")==revision_document.get("source")
+      and len(old_to_new)==len(old_to_new_rows) and len(correction_by_new)==len(correction_rows)
+      and set(old_by_id)==retained.union(old_to_new)
+      and all(block_id in new_by_id and {key:value for key,value in new_by_id[block_id].items() if key!="read_order"}==
+        {key:value for key,value in old_by_id[block_id].items() if key!="read_order"} for block_id in retained)
+      and all(isinstance(new_ids,list) and new_ids and
+        (new_ids==[old_id] if old_id in retained else all(new_id in correction_by_new for new_id in new_ids))
+        for old_id,new_ids in old_to_new.items())
+      and all(isinstance(correction.get("old_block_ids"),list)
+        and (not correction["old_block_ids"] or all(old_id in old_by_id and new_id in (old_to_new.get(old_id) or [])
+          for old_id in correction["old_block_ids"]))
+        and new_id not in old_by_id for new_id,correction in correction_by_new.items())
+      and set(new_by_id)==retained.union(correction_by_new)
+      and all(new_blocks.get(block_id)==old_blocks.get(block_id) for block_id in retained)
+      and len(set(block.get("block_id") for block in blocks))==len(blocks))
+    if not valid_lineage:
+     raise WorkflowError("revision_scope_mismatch","Source revision lineage does not preserve every page and unchanged block or prove each correction mapping.")
+   elif old_pages!=new_pages or old_blocks!=new_blocks:
     raise WorkflowError("revision_scope_mismatch","Source revision must preserve the original complete page and block mapping.")
    if population_ids!=[f"page:{page}" for page in range(1,page_count+1)]:
     raise WorkflowError("revision_population_mismatch","Source revision pause scope must cover every registered physical page.")
@@ -495,7 +558,7 @@ def _recheck(path:Path, *, prior_events:list[dict[str,Any]]|None=None)->int:
     target_path=revision_path
    else: target_path=resolve_local_path(event["target_stage_manifest_path"],require_exists=True)
    target=load_json(target_path)
-   if target.get("stage_type") in {"source_text","source_ocr"}:
+   if target.get("stage_type") in {"source_text","source_ocr","source_revision"}:
     try:
      from pypdf import PdfReader
      from source_contract import validate_stage

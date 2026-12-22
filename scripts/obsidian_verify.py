@@ -39,8 +39,9 @@ def verify(req):
             try: safe_relative(target)
             except AdapterError:
                 issues.append(Path(target).name); continue
-            # Resolve only inside this staged scope, allowing basename links.
-            candidate=Path(rel).parent/target
+            # Accept vault-qualified paths only within the declared scope.
+            target_path=Path(target)
+            candidate=target_path if tuple(target_path.parts[:len(scope.parts)])==scope.parts else Path(rel).parent/target
             candidates={candidate.as_posix(),(candidate.with_suffix(".md")).as_posix(),(candidate.with_suffix(".pdf")).as_posix()}
             explicit_dir="/" in target
             if not any(c in stage_files for c in candidates) and (explicit_dir or Path(target).stem not in {Path(k).stem for k in stage_files}):
@@ -60,9 +61,9 @@ def verify(req):
     if not vault: raise AdapterError("CLI_UNAVAILABLE","必须提供明确 vault_name",True,"pending_cli_validation")
     def run(args,text=True):
         try:
-            kw={"capture_output":True,"timeout":20,"check":False}
-            if text:kw.update(text=True,encoding="utf-8",errors="replace")
-            return subprocess.run(args,**kw)
+            if text:
+                return subprocess.run(args,capture_output=True,timeout=20,check=False,text=True,encoding="utf-8",errors="replace")
+            return subprocess.run(args,capture_output=True,timeout=20,check=False)
         except (OSError,subprocess.TimeoutExpired) as e: raise AdapterError("CLI_UNAVAILABLE","Obsidian CLI 不可用",True,"pending_cli_validation") from e
     h=run([binary,"help"])
     if h.returncode or "read" not in h.stdout+h.stderr or "vault" not in h.stdout+h.stderr or "info" not in h.stdout+h.stderr:
@@ -74,11 +75,11 @@ def verify(req):
         raise AdapterError("VAULT_ROOT_MISMATCH","CLI 指定 vault 根目录不匹配",True,"pending_cli_validation")
     checked=0
     for rel,path in stage_files.items():
-        actual=root.joinpath(*Path(rel).parts)
+        actual_path=root.joinpath(*Path(rel).parts)
         # Verify only files that have already been transactionally published.
-        if not actual.is_file(): raise AdapterError("CLI_UNAVAILABLE","目标文件尚未写入，不能回读",True,"pending_cli_validation")
+        if not actual_path.is_file(): raise AdapterError("CLI_UNAVAILABLE","目标文件尚未写入，不能回读",True,"pending_cli_validation")
         expected_hash=hashlib.sha256(path.read_bytes()).hexdigest()
-        if hashlib.sha256(actual.read_bytes()).hexdigest()!=expected_hash:
+        if hashlib.sha256(actual_path.read_bytes()).hexdigest()!=expected_hash:
             raise AdapterError("CLI_READBACK_MISMATCH","Vault 本地文件字节哈希与 staging 不一致",True,"rolled_back",{"path":rel})
         if path.suffix.lower() not in (".md",".base"):continue
         rr=run([binary,f"vault={vault}","read",f"path={rel}"],text=False)

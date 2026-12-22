@@ -4,7 +4,8 @@
   "additionalProperties": false,
   "required": ["schema_version", "status", "execution_evidence", "test_only", "input_kind", "execution_kind", "source_execution_kind", "requirements_execution_kind", "requirements_source_execution_kind", "requirements_model_execution_kind", "requirements_evidence_kind", "model_execution_kind", "evidence_kind", "source_mode", "per_category", "TP", "FN", "FP", "denominator", "evaluable_sample_count", "negative_sample_count", "uncertain_count", "missed_finding_ids", "missed_findings"],
   "properties": {
-    "schema_version": {"const": "1.0"},
+    "candidate_scan_policy": {"enum": ["legacy_v1", "ocr_risk_v2", "coverage_v3", "coverage_v4", "coverage_v5", "coverage_v6"]},
+    "evaluation_only": {"const": true}, "source_status": {"const": "source_pending_review"}, "pass_eligible": {"const": false}, "human_reviewed": {"const": false}, "schema_version": {"const": "1.0"},
     "status": {"enum": ["scored", "insufficient_evidence"]},
     "execution_evidence": {"enum": ["bound", "missing"]},
     "test_only": {"type": "boolean"},
@@ -43,5 +44,5 @@
       "properties": {"TP": {"type": "integer", "minimum": 0}, "FN": {"type": "integer", "minimum": 0}, "FP": {"type": "integer", "minimum": 0}, "denominator": {"type": "integer", "minimum": 0},
         "positive_sample_count": {"type": "integer", "minimum": 0}, "evaluable_sample_count": {"type": "integer", "minimum": 0}, "negative_sample_count": {"type": "integer", "minimum": 0}, "uncertain_count": {"type": "integer", "minimum": 0},
         "missed_finding_ids": {"type": "array", "items": {"type": "string"}}, "missed_findings": {"type": "array", "items": {"$ref": "#/$defs/missed_finding"}}, "recall_status": {"enum": ["evaluable", "insufficient_evidence"]}}}
-  }
+  }, "allOf": [{"if":{"properties":{"evaluation_only":{"const":true}},"required":["evaluation_only"]},"then":{"required":["source_status","pass_eligible","human_reviewed"]}}]
 }

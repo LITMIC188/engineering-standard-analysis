@@ -87,6 +87,74 @@ def validate_requirements(reqs):
         raise AdapterError("INPUT_INVALID", "requirement_id 重复")
 
 
+SPAN_BINDING_MODE = "frozen_block_spans_v1"
+
+
+def _source_matches(left: dict, right: dict, keys=("file", "sha256", "pdf_page", "page_kind", "locator")) -> bool:
+    return isinstance(left, dict) and isinstance(right, dict) and all(left.get(key) == right.get(key) for key in keys)
+
+
+def _validate_frozen_block_spans(row: dict, blocks: dict, headings: dict, requirements: dict, source_hash: str) -> list[dict]:
+    """Validate the opt-in exact-span binding against immutable frozen blocks."""
+    spans = row.get("source_spans")
+    if not isinstance(spans, list) or not spans:
+        raise AdapterError("SOURCE_NOT_VERIFIED", "span 模式要求非空 source_spans")
+    if row.get("review_status") not in {"draft", "blocked"}:
+        raise AdapterError("INPUT_INVALID", "span 模式只接受 draft 或 blocked 要求")
+    heading_id = row.get("heading_id")
+    heading = headings.get(heading_id) if isinstance(heading_id, str) else None
+    heading_block = blocks.get(heading.get("block_id")) if heading else None
+    if (not heading or not heading_block or heading.get("clause_id") != row.get("clause_id")
+            or not isinstance(heading.get("title"), str) or not heading["title"]
+            or heading["title"] not in heading_block.get("original_text", "")
+            or heading_block.get("clause_id") != row.get("clause_id")
+            or not _source_matches(heading.get("source", {}), heading_block.get("source", {}))
+            or heading_block.get("source", {}).get("sha256") != source_hash):
+        raise AdapterError("SOURCE_NOT_VERIFIED", "heading_id 未绑定到该 clause 的真实冻结标题块")
+
+    validated = []
+    for expected_sequence, span in enumerate(spans, start=1):
+        if not isinstance(span, dict):
+            raise AdapterError("SOURCE_NOT_VERIFIED", "source span 必须是对象")
+        sequence, start, end = span.get("sequence"), span.get("start"), span.get("end")
+        if (isinstance(sequence, bool) or not isinstance(sequence, int)
+                or isinstance(start, bool) or not isinstance(start, int)
+                or isinstance(end, bool) or not isinstance(end, int)):
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span sequence/start/end 必须为整数")
+        if sequence != expected_sequence:
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span sequence 必须严格从 1 连续递增")
+        block_id = span.get("block_id")
+        block = blocks.get(block_id) if isinstance(block_id, str) else None
+        quote = span.get("quote")
+        text = block.get("original_text") if block else None
+        if not block or not isinstance(text, str) or not isinstance(quote, str) or not quote:
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span 缺少真实冻结 block 或非空 quote")
+        if start < 0 or end <= start or end > len(text) or text[start:end] != quote:
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span offset 与冻结 block 中的 quote 不一致")
+        if span.get("clause_id") != block.get("clause_id"):
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span clause_id 与真实冻结 block 不一致")
+        if not _source_matches(span.get("source", {}), block.get("source", {})) or block.get("source", {}).get("sha256") != source_hash:
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span source/page/hash 与真实冻结 block 不一致")
+        span_source = span.get("source", {})
+        if (("standard_id" in span_source and span_source.get("standard_id") != requirements.get("standard_id"))
+                or ("edition" in span_source and str(span_source.get("edition")) != str(requirements.get("edition")))):
+            raise AdapterError("SOURCE_NOT_VERIFIED", "span source 标准/版次与 requirements 不一致")
+        validated.append({"sequence": sequence, "block_id": block_id, "clause_id": block["clause_id"],
+                          "start": start, "end": end, "quote": quote, "source": block["source"]})
+
+    first = validated[0]
+    if row.get("block_id") != first["block_id"] or row.get("clause_id") != first["clause_id"]:
+        raise AdapterError("SOURCE_NOT_VERIFIED", "requirement block_id/clause_id 必须绑定首个 source span")
+    if row.get("quote") != "\n".join(span["quote"] for span in validated):
+        raise AdapterError("SOURCE_NOT_VERIFIED", "requirement quote 必须等于按序拼接的 span 原文")
+    row_source = row.get("source", {})
+    if not _source_matches(row_source, first["source"]):
+        raise AdapterError("SOURCE_NOT_VERIFIED", "requirement source 必须与首个 source span 一致")
+    if row_source.get("sha256") != source_hash or row_source.get("standard_id") != requirements.get("standard_id") or str(row_source.get("edition")) != str(requirements.get("edition")):
+        raise AdapterError("SOURCE_NOT_VERIFIED", "requirement source 标准/版次/hash 与冻结源不一致")
+    return validated
+
+
 def gate(req: dict, reqs: dict, verified: dict, article_path: Path, clauses_path: Path, registry: dict):
     if verified.get("source_complete") is not True or verified.get("review_status") != "source_checked":
         raise AdapterError("SOURCE_NOT_VERIFIED", "冻结源未完整且经核验", details={"gate": "verified_source"})
@@ -117,12 +185,24 @@ def gate(req: dict, reqs: dict, verified: dict, article_path: Path, clauses_path
     validate_requirements(reqs)
     if not reqs.get("requirements"):
         raise AdapterError("INPUT_INVALID", "requirements 为空")
+    blocks={b.get("block_id"):b for b in clauses.get("blocks",[]) if b.get("block_id")}
+    headings={h.get("heading_id"):h for h in registry.get("headings",[]) if h.get("heading_id")}
+    headings_by_block={h.get("block_id"):h for h in registry.get("headings",[]) if h.get("block_id") and h.get("title")}
+    binding_modes = {row.get("source_binding_mode") for row in reqs["requirements"]}
+    if len(binding_modes) > 1:
+        raise AdapterError("INPUT_INVALID", "同一 requirements 文档不得混用 source_binding_mode")
     for row in reqs["requirements"]:
         if row.get("review_status") not in REQ_STATUS:
             raise AdapterError("INPUT_INVALID", "要求审核状态无效")
         if row.get("source", {}).get("sha256") != req["source_sha256"]:
             raise AdapterError("SOURCE_NOT_VERIFIED", "要求引用的源文件哈希不匹配")
-        block=next((b for b in clauses.get("blocks",[]) if b.get("block_id")==row.get("block_id")),None)
+        binding_mode = row.get("source_binding_mode")
+        if binding_mode is not None and binding_mode != SPAN_BINDING_MODE:
+            raise AdapterError("INPUT_INVALID", "未知 source_binding_mode")
+        if binding_mode == SPAN_BINDING_MODE:
+            _validate_frozen_block_spans(row, blocks, headings, reqs, req["source_sha256"])
+            continue
+        block=blocks.get(row.get("block_id"))
         if not block or block.get("clause_id")!=row.get("clause_id") or not row.get("quote") or row["quote"] not in block.get("original_text",""):
             raise AdapterError("SOURCE_NOT_VERIFIED", "要求的 block_id、clause_id 或逐字 quote 无法回溯到 clauses")
         bs=block.get("source",{}); rs=row.get("source",{})
@@ -135,10 +215,10 @@ def gate(req: dict, reqs: dict, verified: dict, article_path: Path, clauses_path
             rr = row.get("review_record")
             if not isinstance(rr, dict) or not all(isinstance(rr.get(k), str) and rr[k].strip() for k in ("reviewer", "reviewed_at", "approval_evidence")):
                 raise AdapterError("SOURCE_NOT_VERIFIED", "approved 要求缺少真实审核记录")
-    headings={h.get("block_id"):h for h in registry.get("headings",[]) if h.get("block_id") and h.get("title")}
-    blocks={b.get("block_id"):b for b in clauses.get("blocks",[])}
     for row in reqs["requirements"]:
-        heading=headings.get(row.get("block_id")); block=blocks.get(row.get("block_id"))
+        if row.get("source_binding_mode") == SPAN_BINDING_MODE:
+            continue
+        heading=headings_by_block.get(row.get("block_id")); block=blocks.get(row.get("block_id"))
         hs=heading.get("source",{}) if heading else {};bs=block.get("source",{}) if block else {}
         if not heading or not block or heading.get("clause_id")!=row.get("clause_id") or any(hs.get(k)!=bs.get(k) for k in ("file","sha256","pdf_page","page_kind","locator")) or heading["title"] not in block.get("original_text",""):
             raise AdapterError("SOURCE_NOT_VERIFIED","标题登记项未在对应源语 block 中找到")
@@ -150,7 +230,8 @@ def quote_yaml(s: str) -> str:
     return json.dumps(str(s), ensure_ascii=False)
 
 
-def render_note(req: dict, job_id: str, standard_id: str, edition: str, source_hash: str, titles: dict, article_name: str) -> str:
+def render_note(req: dict, job_id: str, standard_id: str, edition: str, source_hash: str, titles: dict, article_name: str,
+                validated_spans: list[dict] | None = None, reference_states: dict | None = None) -> str:
     rid = req["requirement_id"]
     clause = req["clause_id"]
     title = titles.get(clause)
@@ -165,13 +246,53 @@ def render_note(req: dict, job_id: str, standard_id: str, edition: str, source_h
         "esa_requirement_level": req.get("requirement_level", "unknown"), "esa_pdf_page": source.get("pdf_page"),
         "tags": ["standard/requirement", f"esa/{status}"],
     }
+    if req.get("source_binding_mode") == SPAN_BINDING_MODE:
+        fm["esa_source_binding_mode"] = SPAN_BINDING_MODE
+        fm["esa_heading_id"] = req["heading_id"]
     body = [f"# {clause} {title}", "", f"> [!warning] {status}", "> 此笔记仅反映冻结源及其审核状态；未批准内容不得用于正式符合性判断。", "", "## 原文证据"]
-    original_quote = req.get("quote") or source.get("quote")
-    if original_quote:
-        body.extend(["> " + str(original_quote).replace("\n", "\n> "), ""])
+    if validated_spans:
+        for span in validated_spans:
+            span_source = span["source"]
+            page = span_source.get("pdf_page")
+            locator = f"PDF page {page}" if page is not None else span_source.get("locator", "unknown locator")
+            body.extend([f"### 来源片段 {span['sequence']} · {locator} · block {span['block_id']} · clause {span['clause_id']}",
+                         "> " + span["quote"].replace("\n", "\n> "), ""])
     else:
+        original_quote = req.get("quote") or source.get("quote")
+        if original_quote:
+            body.extend(["> " + str(original_quote).replace("\n", "\n> "), ""])
+    notes = req.get("agent_engineering_notes", req.get("engineering_notes"))
+    if notes:
+        body.extend(["## 工程注释"])
+        note_rows = notes if isinstance(notes, list) else [notes]
+        for item in note_rows:
+            if isinstance(item, dict):
+                value = item.get("note")
+                status = item.get("status")
+                if isinstance(status, str) and status.strip():
+                    value = f"[{status.strip()}] {value}" if value else f"[{status.strip()}]"
+            else:
+                value = item
+            if value is not None:
+                body.append(f"- {value}")
+        body.append("")
+    reference_ids = req.get("reference_ids", [])
+    states = reference_states or {}
+    if reference_ids:
+        body.extend(["## 引用状态"])
+        for reference_id in reference_ids:
+            state = states.get(reference_id)
+            if state is None:
+                label = "未提供闭环记录，待核验"
+            else:
+                label = str(state.get("status", "pending"))
+                if state.get("task_status"):
+                    label += f" / {state['task_status']}"
+            body.append(f"- {reference_id}：{label}")
+        body.append("")
+    elif not (req.get("quote") or source.get("quote")):
         body.extend(["原文证据尚未提供。", ""])
-    body.extend(["## 要求摘要", str(req.get("summary", "")), "", "## 来源追溯", f"- PDF 页码：{source.get('pdf_page')}", f"- 冻结源哈希：`{source_hash}`", f"- 源语全文：[[{article_name}]]", ""])
+    body.extend(["## 要求摘要", str(req.get("summary", "")), "", "## 来源追溯", f"- PDF 页码：{source.get('pdf_page')}", f"- 冻结源哈希：`{source_hash}`", f"- 源语全文：[[{article_name}|01_原文]]", ""])
     return "---\n" + yaml_text(fm) + "\n---\n\n" + "\n".join(body)
 
 
@@ -218,17 +339,25 @@ def render(request: dict) -> dict:
     outdir = Path(payload["staging_dir"]).resolve()
     scope = safe_relative(request["target_scope"].rstrip("/"))
     requirement_dir = str(scope / "04_要求")
-    article_name = "01_原文"
-    outputs = []
+    article_name = str(scope / "01_原文")
+    outputs: list[tuple[str, str | bytes]] = []
     # Validate generated YAML with the installed parser before staging.
     notes = []
+    clauses_for_render = load_json(clauses_path)
+    blocks = {b.get("block_id"): b for b in clauses_for_render.get("blocks", []) if b.get("block_id")}
+    headings = {h.get("heading_id"): h for h in registry.get("headings", []) if h.get("heading_id")}
+    reference_states = {item.get("reference_id"): item for item in reqs.get("reference_closure", {}).get("references", []) if isinstance(item, dict) and item.get("reference_id")}
     for row in reqs["requirements"]:
         lookup = dict(titles)
         if row.get("heading_id") and row["heading_id"] in titles:
             lookup[row["clause_id"]] = titles[row["heading_id"]]
         if row.get("block_id") and row["block_id"] in titles:
             lookup[row["clause_id"]] = titles[row["block_id"]]
-        text = render_note(row, request["job_id"], reqs["standard_id"], reqs["edition"], request["source_sha256"], lookup, article_name)
+        validated_spans = None
+        if row.get("source_binding_mode") == SPAN_BINDING_MODE:
+            validated_spans = _validate_frozen_block_spans(row, blocks, headings, reqs, request["source_sha256"])
+        text = render_note(row, request["job_id"], reqs["standard_id"], reqs["edition"], request["source_sha256"], lookup, article_name,
+                           validated_spans=validated_spans, reference_states=reference_states)
         front = text.split("---", 2)[1]
         json.loads(front)
         notes.append((row["requirement_id"], text))
@@ -267,8 +396,8 @@ def render(request: dict) -> dict:
         if not src.is_file():
             raise AdapterError("LINK_TARGET_MISSING", "附件源文件不存在")
         rel = safe_relative(item["target_path"])
-        actual = sha(src.read_bytes())
-        if item.get("sha256") != actual:
+        actual_digest = sha(src.read_bytes())
+        if item.get("sha256") != actual_digest:
             raise AdapterError("LINK_TARGET_MISSING", "附件哈希不匹配", details={"attachment": rel.as_posix()})
         attachment_outputs.append((str(scope / rel), src.read_bytes()))
     # Convert absolute source image references to portable Vault embeds using
@@ -285,7 +414,7 @@ def render(request: dict) -> dict:
         return match.group(0)
     # Greedy line-local destination preserves literal parentheses in Windows paths.
     article_text = re.sub(r"!\[([^\]]*)\]\(([^\n]+)\)", replace_image, article_text)
-    if re.search(r"(?i)(?:[A-Z]:[\\/]|file://)", article_text):
+    if re.search(r"(?i)(?<![A-Z0-9+.-])(?:[A-Z]:[\\/]|file://)", article_text):
         raise AdapterError("LINK_TARGET_MISSING", "源语全文保留绝对文件路径")
     article_links = re.findall(r"!?\[\[([^\]]+)\]\]", article_text)
     known = {"01_原文", "01_原文.md"} | {Path(p).stem for p, _ in outputs}
@@ -324,16 +453,16 @@ def render(request: dict) -> dict:
     manifest_bytes=(json.dumps(manifest,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
     plan=[]
     folded=set()
-    for rel,data in body_bytes:
-        safe_relative(rel);key=rel.casefold()
+    for output_path,data in body_bytes:
+        safe_relative(output_path);key=output_path.casefold()
         if key in folded:raise AdapterError("PATH_OUTSIDE_VAULT","staging 输出存在大小写路径碰撞")
-        folded.add(key);dest=outdir.joinpath(*PurePosixPath(rel).parts)
+        folded.add(key);dest=outdir.joinpath(*PurePosixPath(output_path).parts)
         current=outdir
-        for part in PurePosixPath(rel).parts:
+        for part in PurePosixPath(output_path).parts:
             current=current/part
             if current.is_symlink():raise AdapterError("PATH_OUTSIDE_VAULT","staging 目标包含符号链接")
         if dest.exists() and (not dest.is_file() or sha(dest.read_bytes())!=sha(data)):
-            raise AdapterError("WRITE_CONFLICT","staging 文件已存在且内容不同",details={"path":rel})
+            raise AdapterError("WRITE_CONFLICT","staging 文件已存在且内容不同",details={"path":output_path})
         plan.append((dest,data))
     mpath=outdir/".esa_staging_manifest.json"
     if mpath.exists() and (not mpath.is_file() or mpath.read_bytes()!=manifest_bytes):raise AdapterError("WRITE_CONFLICT","staging manifest 已存在且内容不同")

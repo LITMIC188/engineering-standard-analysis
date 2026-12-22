@@ -87,11 +87,11 @@ class GoldsetCliTests(unittest.TestCase):
             fixtures.text_pdf_pages = unicode_cjk_pdf_pages
             try:
                 manifest, candidate_path, advance_path, candidate = prepare_ready_source(
-                    root, source_lang="zh", source_pages=[["若压力超过5 bar，则停止；不得重启。"]])
+                    root, source_lang="zh", source_pages=[["若压力超过5 bar，则停止；不得重启。 fromP1to15o0kPa. 12V 5s 10min 20h"]])
             finally:
                 fixtures.text_pdf_pages = regular_pdf_builder
             block = candidate["blocks"][0]
-            self.assertEqual(block["original_text"], "若压力超过5 bar，则停止；不得重启。")
+            self.assertEqual(block["original_text"], "若压力超过5 bar，则停止；不得重启。 fromP1to15o0kPa. 12V 5s 10min 20h")
             req_export = root / "req-export.json"
             req_export.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
                 "stage_id": "source-only-req-export", "source_advance_manifest_path": str(advance_path),
@@ -155,6 +155,52 @@ class GoldsetCliTests(unittest.TestCase):
             self.assertTrue(all(item["translation_required"] is False and item["translation_span"] is None and item["translation_text"] is None for item in samples["samples"]))
             self.assertTrue(all(item["source_locator"]["sha256"] == candidate["source"]["sha256"] for item in samples["samples"]))
             self.assertEqual(samples["source_mode"], "source_only")
+            # An opt-in scanner finds OCR-confused numeric tokens without rewriting them.
+            legacy_bytes = (manifest.parent / "workflow-stages" / "source-only-goldset-export" / "samples.json").read_bytes()
+            self.assertFalse(any(item["source_span"]["quote"] == "15o0" for item in samples["samples"]))
+            scan_request = root / "goldset-ocr-risk-export.json"
+            scan_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "source-only-ocr-risk-export", "requirements_stage_manifest_path": str(manifest.parent / "workflow-stages" / "source-only-req-import" / "stage-manifest.json"),
+                "source_only": True, "candidate_scan_policy": "ocr_risk_v2", "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["export", "--request", str(scan_request)], 0)
+            scan_stage = manifest.parent / "workflow-stages" / "source-only-ocr-risk-export" / "stage-manifest.json"
+            from goldset import load_goldset_stage
+            scanned = load_goldset_stage(scan_stage, allow_controlled_test=True)["samples"]
+            self.assertEqual(scanned["candidate_scan_policy"], "ocr_risk_v2")
+            confused = next(item for item in scanned["samples"] if item["source_span"]["quote"] == "15o0")
+            self.assertEqual(confused["category"], "number")
+            self.assertEqual(confused["source_text"], block["original_text"])
+            self.assertNotIn("expected_findings", confused)
+            for token, quote in (("12V", "12"), ("5s", "5"), ("10min", "10"), ("20h", "20")):
+                start = block["original_text"].index(token)
+                self.assertTrue(any(item["category"] == "number" and item["source_span"] ==
+                    {"start": start, "end": start + len(quote), "quote": quote} for item in scanned["samples"]), token)
+            self.assertEqual((manifest.parent / "workflow-stages" / "source-only-goldset-export" / "samples.json").read_bytes(), legacy_bytes)
+            legacy_stage = manifest.parent / "workflow-stages" / "source-only-goldset-export" / "stage-manifest.json"
+            self.assertEqual(load_goldset_stage(legacy_stage, allow_controlled_test=True)["samples"], samples)
+            scanned_annotations = root / "ocr-risk-annotations.json"
+            scanned_annotations.write_bytes(canonical_json({"schema_version": "1.0",
+                "samples_sha256": hashlib.sha256(canonical_json(scanned)).hexdigest(), "test_only": True,
+                "human_confirmed": False, "answers": [{"sample_id": item["sample_id"], "uncertain": False,
+                    "expected_findings": []} for item in scanned["samples"]]}))
+            scan_freeze = root / "ocr-risk-freeze.json"
+            scan_freeze.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "ocr-risk-freeze", "export_stage_manifest_path": str(scan_stage),
+                "annotations_path": str(scanned_annotations), "test_only": True, "task_id": "ocr-risk-blind",
+                "expected_producer": {"model": "fixture-model", "effort": "medium", "role": "reviewer"},
+                "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["freeze", "--request", str(scan_freeze)], 0)
+            scanned_frozen = load_goldset_stage(manifest.parent / "workflow-stages" / "ocr-risk-freeze" / "stage-manifest.json", allow_controlled_test=True)
+            self.assertEqual(scanned_frozen["blind-input.json"]["candidate_scan_policy"], "ocr_risk_v2")
+            self.assertEqual(scanned_frozen["goldset-manifest.json"]["candidate_scan_policy"], "ocr_risk_v2")
+            from workflow_contract import WorkflowError
+            policy_request_bytes = scan_request.read_bytes()
+            altered = json.loads(policy_request_bytes)
+            altered["candidate_scan_policy"] = "legacy_v1"
+            scan_request.write_bytes(canonical_json(altered))
+            with self.assertRaises(WorkflowError):
+                load_goldset_stage(scan_stage, allow_controlled_test=True)
+            scan_request.write_bytes(policy_request_bytes)
             negation = next(item for item in samples["samples"] if item["category"] == "negation")
             annotation = {"schema_version": "1.0", "samples_sha256": hashlib.sha256(canonical_json(samples)).hexdigest(),
                 "test_only": True, "human_confirmed": False, "answers": [
@@ -206,6 +252,34 @@ class GoldsetCliTests(unittest.TestCase):
             self.assertEqual(report["per_category"]["negation"]["TP"], 1)
             self.assertEqual(report["execution_kind"], "controlled_test")
             self.assertEqual(report["source_mode"], "source_only")
+            # Versioned exports also survive the public freeze -> blind evaluation handoff.
+            scan_blind = scanned_frozen["blind-input.json"]
+            scan_body = {"samples": [{"sample_id": item["sample_id"], "findings": []} for item in scan_blind["samples"]]}
+            scan_trace_base = {**trace_base, "task_ref": "codex-agent:ocr-risk-blind", "turn_or_call_id": "ocr-risk-blind",
+                "task_id": scan_blind["task_id"], "request_sha256": scan_blind["request_sha256"],
+                "result_content_sha256": hashlib.sha256(canonical_json(scan_body)).hexdigest()}
+            scan_raw = root / "ocr-risk-blind-raw.json"
+            scan_raw.write_bytes(canonical_json(scan_trace_base))
+            scan_trace = root / "ocr-risk-blind-trace.json"
+            scan_trace.write_bytes(canonical_json({"schema_version": "1.0", "capture_method": "codex_subagent_tool",
+                **scan_trace_base, "captured_at": "2026-10-23T00:00:00Z",
+                "raw_record": {"path": str(scan_raw), "sha256": hashlib.sha256(scan_raw.read_bytes()).hexdigest()}}))
+            scan_result = root / "ocr-risk-blind-result.json"
+            scan_result.write_bytes(canonical_json({"schema_version": "1.0", "task_id": scan_blind["task_id"],
+                "task_kind": "semantic_review", "request_sha256": scan_blind["request_sha256"],
+                "input_sha256": scan_blind["input_sha256"], "producer": {"execution_kind": "controlled_test",
+                    "model": "fixture-model", "effort": "medium", "task_ref": scan_trace_base["task_ref"]}, "result": scan_body,
+                "evidence_refs": [{"kind": "codex_task_trace", "path": str(scan_trace),
+                    "sha256": hashlib.sha256(scan_trace.read_bytes()).hexdigest()}]}))
+            scan_evaluate = root / "ocr-risk-evaluate.json"
+            scan_evaluate.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "ocr-risk-evaluate", "freeze_stage_manifest_path": str(manifest.parent / "workflow-stages" / "ocr-risk-freeze" / "stage-manifest.json"),
+                "result_path": str(scan_result), "allow_controlled_test": True}), encoding="utf-8")
+            run(CLI, ["evaluate", "--request", str(scan_evaluate)], 0)
+            scan_report = load_goldset_stage(manifest.parent / "workflow-stages" / "ocr-risk-evaluate" / "stage-manifest.json", allow_controlled_test=True)["report"]
+            self.assertEqual(scan_report["candidate_scan_policy"], "ocr_risk_v2")
+            self.assertEqual(scan_report["denominator"], 0)
+            self.assertEqual(scan_report["per_category"]["number"]["recall_status"], "insufficient_evidence")
 
             invalid_translation_freeze = json.loads(freeze_req.read_text(encoding="utf-8"))
             invalid_translation_freeze.update({"stage_id": "source-only-freeze-invalid-translation",
@@ -248,6 +322,187 @@ class GoldsetCliTests(unittest.TestCase):
                 "result_path": str(invalid_translation_result), "allow_controlled_test": True}), encoding="utf-8")
             invalid_translation_response = run(CLI, ["evaluate", "--request", str(invalid_translation_eval)], 3)
             self.assertEqual(invalid_translation_response["code"], "evaluation_span_invalid")
+
+    def test_cross_block_safety_spans_keep_each_blocks_text_and_locator(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from job_contract import canonical_json
+        from tests.test_source_advance_cli import SourceAdvanceCliTests
+        from tests.evaluation_fixtures import _run, _trace
+        from goldset import load_goldset_stage
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = SourceAdvanceCliTests()
+            manifest, candidate, review, source = fixture.prepare_pipeline(root, second_page=True)
+            advance_dir, response = fixture.advance(root, manifest, candidate, review, allow_controlled_test=True)
+            self.assertEqual(response["status"], "complete")
+            advance = advance_dir / "stage-manifest.json"
+            blocks = source["blocks"]
+            self.assertEqual(len(blocks), 2)
+            stages = manifest.parent / "workflow-stages"
+            request = root / "cross-block-req-export.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "cross-block-req-export", "candidate_stage_manifest_path": str(candidate),
+                "source_advance_manifest_path": str(advance), "block_ids": [b["block_id"] for b in blocks],
+                "task_id": "cross-block-req-task", "task_kind": "requirements", "source_mode": "ready",
+                "expected_producer": {"model": "gpt-6-luna", "effort": "medium", "role": "extractor"},
+                "allow_controlled_test": True}))
+            _run("requirements_draft.py", "export", "--request", str(request))
+            task = json.loads((stages / "cross-block-req-export" / "task.json").read_text(encoding="utf-8"))
+            spans = [{"block_id": b["block_id"], "start": 0, "end": len(b["original_text"]),
+                "quote": b["original_text"]} for b in blocks]
+            requirement = {"block_id": blocks[0]["block_id"], "source_spans": spans,
+                "summary": "Synthetic requirement spans two source blocks", "requirement_level": "mandatory",
+                "applicability": "applicable", "fields": [{"name": "criterion", "source_spans": spans}],
+                "conditions": [], "exceptions": [], "risk_tier": "safety_critical",
+                "rationale": "Controlled cross-block fixture", "topic_id": "safety", "test_item_ids": ["safety-test"]}
+            result_path = root / "cross-block-result.json"
+            result_path.write_bytes(canonical_json(_trace(root, task, {"requirements": [requirement]}, "cross-block")))
+            request = root / "cross-block-req-import.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "cross-block-req-import", "task_stage_manifest_path": str(stages / "cross-block-req-export" / "stage-manifest.json"),
+                "result_path": str(result_path), "attempt_id": "cross-block-attempt", "allow_controlled_test": True}))
+            _run("requirements_draft.py", "import", "--request", str(request))
+            request = root / "cross-block-goldset-export.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "cross-block-goldset-export", "requirements_stage_manifest_path": str(stages / "cross-block-req-import" / "stage-manifest.json"),
+                "source_only": True, "allow_controlled_test": True}))
+            self.invoke(["export", "--request", str(request)], 0)
+            loaded = load_goldset_stage(stages / "cross-block-goldset-export" / "stage-manifest.json", allow_controlled_test=True)
+            safety = [row for row in loaded["samples"]["samples"] if row["category"] == "safety"]
+            self.assertEqual({row["block_id"] for row in safety}, {b["block_id"] for b in blocks})
+            self.assertEqual(len(safety), 2)
+            by_id = {b["block_id"]: b for b in blocks}
+            for row in safety:
+                block = by_id[row["block_id"]]
+                self.assertEqual(row["source_text"], block["original_text"])
+                self.assertEqual(row["source_span"], {k: v for k, v in next(span for span in spans if span["block_id"] == row["block_id"]).items() if k != "block_id"})
+                self.assertEqual(row["source_locator"]["pdf_page"], block["source"]["pdf_page"])
+                self.assertEqual(row["source_text"][row["source_span"]["start"]:row["source_span"]["end"]], row["source_span"]["quote"])
+
+    def test_pending_evaluation_pair_keeps_its_restrictions_through_goldset(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from job_contract import canonical_json
+        from tests.evaluation_fixtures import prepare_evaluation_articles, _run, _trace
+        from goldset import load_goldset_stage
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = prepare_evaluation_articles(root)
+            manifest = fixture["manifest"]
+            stages = manifest.parent / "workflow-stages"
+            bid = fixture["block"]["block_id"]
+            request = root / "paired-semantic-export.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "paired-semantic-export", "articles_stage_manifest_path": str(fixture["articles_stage_manifest_path"]),
+                "block_ids": [bid], "context_block_ids": [], "task_id": "paired-semantic-task",
+                "expected_producer": {"model": "gpt-6-luna", "effort": "medium", "role": "reviewer"},
+                "allow_controlled_test": True}))
+            _run("semantic_review.py", "export", "--request", str(request))
+            task = json.loads((stages / "paired-semantic-export" / "task.json").read_text(encoding="utf-8"))
+            result_path = root / "paired-semantic-result.json"
+            result_path.write_bytes(canonical_json(_trace(root, task,
+                {"blocks": [{"block_id": bid, "status": "checked", "findings": []}]}, "paired-semantic")))
+            request = root / "paired-semantic-import.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "paired-semantic-import", "task_stage_manifest_path": str(stages / "paired-semantic-export" / "stage-manifest.json"),
+                "result_path": str(result_path), "attempt_id": "paired-semantic-attempt", "allow_controlled_test": True}))
+            _run("semantic_review.py", "import", "--request", str(request))
+            request = root / "paired-goldset-export.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "paired-goldset-export", "requirements_stage_manifest_path": str(fixture["requirements_stage_manifest_path"]),
+                "semantic_stage_manifest_path": str(stages / "paired-semantic-import" / "stage-manifest.json"),
+                "allow_controlled_test": True}))
+            self.invoke(["export", "--request", str(request)], 0)
+            exported = load_goldset_stage(stages / "paired-goldset-export" / "stage-manifest.json", allow_controlled_test=True)
+            samples = exported["samples"]
+            self.assertTrue(samples["evaluation_only"])
+            self.assertEqual(samples["candidate_scan_policy"], "ocr_risk_v2")
+            legacy_request = root / "paired-legacy-request.json"
+            legacy_request.write_bytes(canonical_json({**json.loads(request.read_bytes()),
+                "stage_id": "paired-legacy-rejected", "candidate_scan_policy": "legacy_v1"}))
+            rejected = self.invoke(["export", "--request", str(legacy_request)], 3)
+            self.assertEqual(json.loads(rejected.stdout)["code"], "candidate_scan_policy_invalid")
+            self.assertEqual(samples["source_status"], "source_pending_review")
+            self.assertFalse(samples["pass_eligible"])
+            self.assertFalse(samples["human_reviewed"])
+            self.assertTrue(any(row["category"] == "safety" for row in samples["samples"]))
+            annotation_path = root / "paired-annotations.json"
+            annotation_path.write_bytes(canonical_json({"schema_version": "1.0",
+                "samples_sha256": hashlib.sha256(canonical_json(samples)).hexdigest(), "human_confirmed": False,
+                "test_only": True, "answers": [{"sample_id": row["sample_id"], "uncertain": False,
+                    "expected_findings": []} for row in samples["samples"]]}))
+            request = root / "paired-freeze.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "paired-freeze", "export_stage_manifest_path": str(stages / "paired-goldset-export" / "stage-manifest.json"),
+                "annotations_path": str(annotation_path), "test_only": True, "task_id": "paired-blind-task",
+                "expected_producer": {"model": "gpt-6-luna", "effort": "medium", "role": "reviewer"}, "allow_controlled_test": True}))
+            self.invoke(["freeze", "--request", str(request)], 0)
+            frozen = load_goldset_stage(stages / "paired-freeze" / "stage-manifest.json", allow_controlled_test=True)
+            for document in (frozen["blind-input.json"], frozen["goldset-manifest.json"]):
+                self.assertTrue(document["evaluation_only"])
+                self.assertEqual(document["source_status"], "source_pending_review")
+                self.assertFalse(document["pass_eligible"])
+                self.assertFalse(document["human_reviewed"])
+            blind = frozen["blind-input.json"]
+            result_path = root / "paired-blind-result.json"
+            result_path.write_bytes(canonical_json(_trace(root, blind,
+                {"samples": [{"sample_id": row["sample_id"], "findings": []} for row in blind["samples"]]}, "paired-blind")))
+            request = root / "paired-evaluate.json"
+            request.write_bytes(canonical_json({"schema_version": "1.0", "manifest_path": str(manifest),
+                "stage_id": "paired-evaluate", "freeze_stage_manifest_path": str(stages / "paired-freeze" / "stage-manifest.json"),
+                "result_path": str(result_path), "allow_controlled_test": True}))
+            self.invoke(["evaluate", "--request", str(request)], 0)
+            report = load_goldset_stage(stages / "paired-evaluate" / "stage-manifest.json", allow_controlled_test=True)["report"]
+            self.assertTrue(report["evaluation_only"])
+            self.assertEqual(report["source_status"], "source_pending_review")
+            self.assertFalse(report["pass_eligible"])
+            self.assertFalse(report["human_reviewed"])
+            self.assertEqual(report["per_category"]["safety"]["recall_status"], "insufficient_evidence")
+
+            # A new blind task can carry reviewing instructions without changing the frozen labels.
+            legacy_path = stages / "paired-freeze" / "blind-input.json"
+            legacy_bytes = legacy_path.read_bytes()
+            self.assertEqual(blind["prompt_version"], "goldset-1.0")
+            self.assertNotIn("instructions", blind)
+            new_request = root / "guided-freeze.json"
+            new_request.write_bytes(canonical_json({
+                **json.loads((root / "paired-freeze.json").read_bytes()),
+                "stage_id": "guided-freeze", "task_id": "guided-blind-task", "prompt_version": "goldset-1.1",
+            }))
+            self.invoke(["freeze", "--request", str(new_request)], 0)
+            guided_dir = stages / "guided-freeze"
+            guided = json.loads((guided_dir / "blind-input.json").read_bytes())
+            self.assertEqual(guided["prompt_version"], "goldset-1.1")
+            self.assertEqual(set(guided["instructions"]["categories"]), {"number", "unit", "negation", "condition", "safety"})
+            self.assertIn("qualifier", guided["instructions"]["categories"]["safety"])
+            self.assertEqual(guided["samples"], blind["samples"])
+            self.assertEqual(guided["input_sha256"], blind["input_sha256"])
+            self.assertEqual((guided_dir / "answers.json").read_bytes(), (legacy_path.parent / "answers.json").read_bytes())
+            for secret in ("expected_findings", "annotations_path", "answers_sha256"):
+                self.assertNotIn(secret, json.dumps(guided))
+            guided_result = root / "guided-result.json"
+            guided_result.write_bytes(canonical_json(_trace(root, guided, {
+                "samples": [{"sample_id": row["sample_id"], "findings": []} for row in guided["samples"]],
+            }, "guided-blind")))
+            eval_req = root / "guided-evaluate.json"
+            eval_req.write_bytes(canonical_json({
+                **json.loads(request.read_bytes()), "stage_id": "guided-evaluate",
+                "freeze_stage_manifest_path": str(guided_dir / "stage-manifest.json"), "result_path": str(guided_result),
+            }))
+            self.invoke(["evaluate", "--request", str(eval_req)], 0)
+            guided_report = json.loads((stages / "guided-evaluate" / "evaluation-report.json").read_bytes())
+            self.assertEqual(guided_report["per_category"], report["per_category"])
+            self.assertEqual(legacy_path.read_bytes(), legacy_bytes)
+            guided["instructions"]["categories"]["safety"] = "Use a different review procedure."
+            (guided_dir / "blind-input.json").write_bytes(canonical_json(guided))
+            altered_eval = root / "altered-guidance-evaluate.json"
+            altered_eval.write_bytes(canonical_json({
+                **json.loads(eval_req.read_bytes()), "stage_id": "altered-guidance-evaluate",
+            }))
+            rejected = self.invoke(["evaluate", "--request", str(altered_eval)], 4)
+            self.assertEqual(json.loads(rejected.stdout)["code"], "stage_conflict")
 
     def test_export_freeze_and_blind_evaluate_preserve_exact_unit_scoring(self) -> None:
         """Exercise the frozen file handoff through all three public CLI stages."""

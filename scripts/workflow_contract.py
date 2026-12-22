@@ -226,22 +226,21 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
                                    quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
     from source_advance import _recompute_committed
     from source_contract import validate_stage
+    from source_review import _validate_candidate
 
     job = validate_workflow_job(manifest_path)
     advance_path = resolve_local_path(str(source_advance_manifest_path), require_exists=True)
     candidate_path = resolve_local_path(str(candidate_stage_manifest_path), require_exists=True)
     stage_dir = advance_path.parent
     snapshot, draft = _recompute_committed(job["manifest_path"], advance_path, job["manifest"])
-    candidate_stage = validate_stage(candidate_path)
-    if candidate_stage["manifest"].get("stage_type") not in {"source_text", "source_ocr"}:
-        raise WorkflowError("wrong_candidate_stage", "Translation tasks require a source candidate stage.")
+    candidate, candidate_outputs, candidate_record = _validate_candidate(candidate_path, job["manifest"])
+    candidate_stage = {"manifest": candidate_record, "output_paths": candidate_outputs}
     roles = {item.get("role"): item.get("path") for item in validate_workflow_source_stage(advance_path).get("inputs", [])}
     bound_candidate = roles.get("candidate_stage_manifest")
     if not isinstance(bound_candidate, str) or resolve_local_path(bound_candidate, require_exists=True) != candidate_path:
         raise WorkflowError("candidate_stage_mismatch", "The candidate stage must be the one bound by the current source advance stage.")
     if not block_ids or len(set(block_ids)) != len(block_ids) or not set(block_ids) <= set(draft.get("ready_for_draft", [])):
         raise WorkflowError("block_not_ready", "Every requested translation block must be in the current #6 ready_for_draft scope.")
-    candidate = load_json(candidate_stage["output_paths"]["candidates.json"])
     block_map = {block.get("block_id"): block for block in candidate.get("blocks", []) if isinstance(block, dict)}
     if not set(block_ids) <= block_map.keys():
         raise WorkflowError("candidate_block_missing", "A requested source block is absent from the candidate stage.")
@@ -284,7 +283,8 @@ def validate_current_quality_chain(manifest_path: Path, source_advance_manifest_
 def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_path: Path,
                                   candidate_stage_manifest_path: Path, block_ids: list[str], *,
                                   allow_controlled_test: bool,
-                                  quality_purpose: str = "ordinary_consume") -> dict[str, Any]:
+                                  quality_purpose: str = "ordinary_consume",
+                                  consumer_stage: str = "requirements") -> dict[str, Any]:
     """Validate an explicit candidate-only scope while preserving its pending-review status."""
     from source_advance import _recompute_committed
     from source_contract import validate_stage
@@ -298,8 +298,8 @@ def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_p
         quality_epoch = hashlib.sha256(canonical_json([])).hexdigest()
         control = {"events": ["diagnostic chain validation is owned by the outer resolver"]}
     elif quality_purpose == "ordinary_consume":
-        control = resolve_quality_control(job["manifest_path"], stage_kind="requirements")
-        quality_epoch = assert_quality_consumable(job["manifest_path"], stage_kind="requirements")
+        control = resolve_quality_control(job["manifest_path"], stage_kind=consumer_stage)
+        quality_epoch = assert_quality_consumable(job["manifest_path"], stage_kind=consumer_stage)
     else:
         raise WorkflowError("quality_purpose_invalid", "Unknown fixed quality-check purpose.")
     _, draft = _recompute_committed(job["manifest_path"], advance_path, job["manifest"])
@@ -325,7 +325,7 @@ def validate_pending_review_scope(manifest_path: Path, source_advance_manifest_p
     return {"job": job, "draft": draft, "candidate": candidate, "candidate_manifest": candidate_stage,
             "blocks": [block_map[block_id] for block_id in block_ids], "input_kind": input_kind,
             "execution_kind": execution_kind, "test_only": bool(input_kind == "synthetic" or execution_kind == "controlled_test"),
-            "dependency_hashes": dict(sorted({**dependencies, "quality_epoch:requirements": quality_epoch}.items())), "quality_epoch": quality_epoch, "advance_manifest_path": advance_path,
+            "dependency_hashes": dict(sorted({**dependencies, f"quality_epoch:{consumer_stage}": quality_epoch}.items())), "quality_epoch": quality_epoch, "advance_manifest_path": advance_path,
             "candidate_manifest_path": candidate_path, "source_mode": "pending_review",
             "quality_events_present": bool(control["events"]), "quality_purpose": quality_purpose}
 

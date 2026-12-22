@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://engineering-standard-analysis.local/schemas/source_revision_corrections.schema.json",
+  "title": "ESA source revision corrections packet",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source_sha256", "base_stage_manifest_sha256", "test_only", "corrections"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "base_stage_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "test_only": {"type": "boolean"},
+    "corrections": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/correction"}}
+  },
+  "$defs": {
+    "confirmation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["question_path", "question_sha256", "response_path", "response_sha256"],
+      "properties": {
+        "question_path": {"type": "string", "minLength": 1},
+        "question_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "response_path": {"type": "string", "minLength": 1},
+        "response_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "original_block": {
+      "type": "object", "additionalProperties": false,
+      "required": ["block_id", "text_sha256"],
+      "properties": {
+        "block_id": {"type": "string", "pattern": "^B-[0-9a-f]{20}$"},
+        "text_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "correction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["correction_id", "operation", "clause_id", "pdf_page", "original_blocks", "replacement_text", "confirmation"],
+      "properties": {
+        "correction_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+        "operation": {"enum": ["replace", "insert"]},
+        "clause_id": {"type": "string", "minLength": 1},
+        "pdf_page": {"type": "integer", "minimum": 1},
+        "original_blocks": {"type": "array", "items": {"$ref": "#/$defs/original_block"}},
+        "replacement_text": {"type": "string", "minLength": 1},
+        "table_cell": {
+          "type": "object", "additionalProperties": false,
+          "required": ["table_id", "row_key", "column_key"],
+          "properties": {
+            "table_id": {"type": "string", "minLength": 1},
+            "row_key": {"type": "string", "minLength": 1},
+            "column_key": {"type": "string", "minLength": 1}
+          }
+        },
+        "table_cell_slice": {
+          "type": "object", "additionalProperties": false,
+          "required": ["start", "end", "page_bbox"],
+          "properties": {
+            "start": {"type": "integer", "minimum": 0},
+            "end": {"type": "integer", "minimum": 1},
+            "page_bbox": {
+              "type": "array", "minItems": 4, "maxItems": 4,
+              "items": {"type": "number", "minimum": 0}
+            }
+          }
+        },
+        "confirmation": {"$ref": "#/$defs/confirmation"},
+        "before_block_id": {"type": ["string", "null"], "pattern": "^B-[0-9a-f]{20}$"},
+        "after_block_id": {"type": ["string", "null"], "pattern": "^B-[0-9a-f]{20}$"},
+        "insert_order": {"type": "integer", "minimum": 1}
+      },
+      "allOf": [
+        {"if": {"properties": {"operation": {"const": "replace"}}, "required": ["operation"]}, "then": {"properties": {"original_blocks": {"minItems": 1}}, "not": {"anyOf": [{"required": ["before_block_id"]}, {"required": ["after_block_id"]}, {"required": ["insert_order"]}]}}},
+        {"if": {"properties": {"operation": {"const": "insert"}}, "required": ["operation"]}, "then": {"required": ["before_block_id", "after_block_id", "insert_order"], "properties": {"original_blocks": {"maxItems": 0}}, "anyOf": [{"properties": {"before_block_id": {"type": "string"}}}, {"properties": {"after_block_id": {"type": "string"}}}]}},
+        {"if": {"required": ["table_cell_slice"]}, "then": {"required": ["table_cell"], "properties": {"operation": {"const": "replace"}, "original_blocks": {"minItems": 1, "maxItems": 1}}}}
+      ]
+    }
+  }
+}

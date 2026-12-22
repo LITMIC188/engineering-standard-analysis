@@ -149,6 +149,90 @@ class WorkflowTaskCliTests(unittest.TestCase):
             stale = self.invoke(["import", "--request", str(import_request)], 4)
             self.assertEqual(json.loads(stale.stdout)["code"], "source_hash_mismatch")
 
+    def test_explicit_evaluation_export_preserves_pending_review_and_is_not_pass_eligible(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sys.path.insert(0, str(ROOT / "scripts"))
+            from draft_articles import load_articles_stage
+            from semantic_review import load_semantic_stage
+            from workflow_contract import WorkflowError
+            from workflow_task import load_translation_stage
+            from tests.evaluation_fixtures import prepare_evaluation_articles
+
+            paths = prepare_evaluation_articles(root, risk_tier="safety_critical")
+            with self.assertRaises(WorkflowError) as translation_rejected:
+                load_translation_stage(paths["translation_stage_manifest_path"], allow_controlled_test=True)
+            self.assertEqual(translation_rejected.exception.code, "evaluation_only_rejected")
+            with self.assertRaises(WorkflowError) as rejected:
+                load_articles_stage(paths["articles_stage_manifest_path"], allow_controlled_test=True)
+            self.assertEqual(rejected.exception.code, "evaluation_only_rejected")
+            articles = load_articles_stage(paths["articles_stage_manifest_path"], allow_controlled_test=True,
+                                           allow_evaluation_only=True)
+            self.assertTrue(articles["evaluation_only"])
+            self.assertEqual(articles["source_status"], "source_pending_review")
+            self.assertFalse(articles["pass_eligible"])
+            self.assertFalse(articles["human_reviewed"])
+            self.assertEqual(articles["requirements_stage_manifest_path"], str(paths["requirements_stage_manifest_path"]))
+
+            semantic = load_semantic_stage(paths["semantic_stage_manifest_path"], allow_controlled_test=True)
+            self.assertTrue(semantic["evaluation_only"])
+            self.assertEqual(semantic["source_status"], "source_pending_review")
+            self.assertFalse(semantic["pass_eligible"])
+            self.assertFalse(semantic["human_reviewed"])
+            self.assertEqual(semantic["report"]["requirements_stage_manifest_path"], str(paths["requirements_stage_manifest_path"]))
+            self.assertTrue(semantic["test_only"])
+
+            task = json.loads(paths["semantic_task_stage_manifest_path"].parent.joinpath("task.json").read_text(encoding="utf-8"))
+            self.assertTrue(task["evaluation_only"])
+            self.assertEqual(task["source_status"], "source_pending_review")
+            self.assertFalse(task["pass_eligible"])
+            self.assertFalse(task["human_reviewed"])
+            self.assertEqual(task["requirements_stage_manifest_path"], str(paths["requirements_stage_manifest_path"]))
+
+            ordinary_article_request = root / "ordinary-articles.json"
+            ordinary_article_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(paths["manifest"]),
+                "stage_id": "ordinary-articles-on-evaluation", "candidate_stage_manifest_path": str(paths["candidate_stage_manifest_path"]),
+                "source_advance_manifest_path": str(paths["source_advance_stage_manifest_path"]),
+                "translation_stage_manifest_paths": [str(paths["translation_stage_manifest_path"])],
+                "expected_block_ids": [paths["block"]["block_id"]], "allow_controlled_test": True}), encoding="utf-8")
+            ordinary = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "draft_articles.py"),
+                "build", "--request", str(ordinary_article_request)], cwd=ROOT, capture_output=True, text=True,
+                encoding="utf-8", check=False, env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                    [str(ROOT / "scripts"), os.environ.get("PYTHONPATH", "")])})
+            self.assertEqual(ordinary.returncode, 3, ordinary.stdout + ordinary.stderr)
+            self.assertEqual(json.loads(ordinary.stdout)["code"], "evaluation_only_rejected")
+
+        for risk_tier in ("ordinary", "unknown"):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                paths = prepare_evaluation_articles(root, risk_tier=risk_tier, build_downstream=False)
+                request = root / "untyped-evaluation-export.json"
+                request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(paths["manifest"]),
+                    "stage_id": f"untyped-eval-{risk_tier}",
+                    "source_advance_manifest_path": str(paths["source_advance_stage_manifest_path"]),
+                    "candidate_stage_manifest_path": str(paths["candidate_stage_manifest_path"]),
+                    "block_ids": [paths["block"]["block_id"]], "task_id": f"untyped-{risk_tier}",
+                    "context_block_ids": [], "task_kind": "translation", "evaluation_only": True,
+                    "requirements_stage_manifest_path": str(paths["requirements_stage_manifest_path"]),
+                    "expected_producer": {"model": "gpt-6.1-sol", "effort": "high", "role": "translator"},
+                    "allow_controlled_test": True}), encoding="utf-8")
+                rejected = self.invoke(["export", "--request", str(request)], 3)
+                self.assertEqual(json.loads(rejected.stdout)["code"], "evaluation_risk_untyped")
+                articles_request = root / "untyped-evaluation-articles.json"
+                articles_request.write_text(json.dumps({"schema_version": "1.0", "manifest_path": str(paths["manifest"]),
+                    "stage_id": f"untyped-eval-articles-{risk_tier}",
+                    "candidate_stage_manifest_path": str(paths["candidate_stage_manifest_path"]),
+                    "source_advance_manifest_path": str(paths["source_advance_stage_manifest_path"]),
+                    "translation_stage_manifest_paths": [], "expected_block_ids": [paths["block"]["block_id"]],
+                    "evaluation_only": True, "requirements_stage_manifest_path": str(paths["requirements_stage_manifest_path"]),
+                    "allow_controlled_test": True}), encoding="utf-8")
+                article_rejected = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "draft_articles.py"),
+                    "build", "--request", str(articles_request)], cwd=ROOT, capture_output=True, text=True,
+                    encoding="utf-8", check=False, env={**os.environ, "PYTHONPATH": os.pathsep.join(
+                        [str(ROOT / "scripts"), os.environ.get("PYTHONPATH", "")])})
+                self.assertEqual(article_rejected.returncode, 3, article_rejected.stdout + article_rejected.stderr)
+                self.assertEqual(json.loads(article_rejected.stdout)["code"], "evaluation_risk_untyped")
+
 
 if __name__ == "__main__":
     unittest.main()

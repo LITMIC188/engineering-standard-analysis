@@ -20,3 +20,5 @@ python -X utf8 scripts/source_advance.py validate --request validate-request.jso
 后续消费者应调用 `validate`，请求给出当前 `manifest_path` 与快照 `stage_manifest_path`。它会再次核验已登记源、候选及 review 依赖，并从 review 绑定风险与预期清单重算草稿范围；仅当提交内容与重算结果一致时返回 `ready_for_draft`。SHA-256 绑定内容完整性，不构成签名或身份认证。
 
 请求与输出结构见 `schemas/source_advance_request.schema.json`、`schemas/source_advance_validate_request.schema.json`、`schemas/source_machine_snapshot.schema.json` 和 `schemas/source_draft_input.schema.json`。
+
+For a recomputed source review with bound agent page evidence, only the exact `low_confidence` / `below_minimum_confidence` signal on its explicitly resolved pages is waived. Independent engineering, safety, unknown-risk and expected-scope checks remain. Blocks recorded as layout overlays, nontext or unresolved receive `agent_editorial_overlay_pending`; overlays are never substituted for candidate source text. No human approval or source completeness is inferred.

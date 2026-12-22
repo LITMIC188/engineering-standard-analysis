@@ -4,14 +4,66 @@
   "title": "ESA source review request",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "manifest_path", "stage_id", "candidate_stage_manifest_path", "expected_inventory_path"],
+  "required": [
+    "schema_version",
+    "manifest_path",
+    "stage_id",
+    "candidate_stage_manifest_path",
+    "expected_inventory_path"
+  ],
   "properties": {
-    "schema_version": {"const": "1.0"},
-    "manifest_path": {"type": "string", "minLength": 1},
-    "stage_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
-    "candidate_stage_manifest_path": {"type": "string", "minLength": 1},
-    "expected_inventory_path": {"type": "string", "minLength": 1},
-    "second_candidate_stage_manifest_path": {"type": "string", "minLength": 1},
-    "risk_map_path": {"type": "string", "minLength": 1}
+    "schema_version": {
+      "const": "1.0"
+    },
+    "manifest_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+    },
+    "candidate_stage_manifest_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expected_inventory_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "second_candidate_stage_manifest_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "risk_map_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "page_review_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "page_review_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "page_review_reviewer_id": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "dependentRequired": {
+    "page_review_path": [
+      "page_review_sha256",
+      "page_review_reviewer_id"
+    ],
+    "page_review_sha256": [
+      "page_review_path",
+      "page_review_reviewer_id"
+    ],
+    "page_review_reviewer_id": [
+      "page_review_path",
+      "page_review_sha256"
+    ]
   }
 }

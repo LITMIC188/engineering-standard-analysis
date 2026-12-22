@@ -35,3 +35,7 @@ V2.5 #5 的 `scripts/source_review.py` 根据已登记作业、#3/#4 候选阶�
 `coverage-report.json` 始终包含 `review_complete: false` 与 `human_review_status: "unreviewed"`。下游 #6 可调用 `scripts.source_review.load_review_stage(Path(...))` 只读重验已提交阶段。该入口复核 job 注册、阶段输入/输出哈希，并由实际候选、清单和风险文件重算报告与卡片；输入变化或重算结果不同会抛出 `ContractError`，不能只依赖被改写的报告字符串。
 
 请求与预期清单结构见 `schemas/source_review_request.schema.json` 和 `schemas/source_expected_inventory.schema.json`；输出结构见 `schemas/source_coverage_report.schema.json`、`schemas/source_review_cards.schema.json` 与共享 `schemas/source_stage_manifest.schema.json`。
+
+## Attributed agent page review
+
+An optional `page_review_path`, `page_review_sha256`, and `page_review_reviewer_id` triplet binds explicit agent evidence for the current candidate. See [page review evidence](source-page-review.md). A fully checked, non-empty low-confidence page can replace only its OCR confidence card with an attributed notice. Candidate bytes, engineering routes, other warnings and overall source/human approval remain unchanged. Layout, nontext and unresolved block overlays are retained separately and blocked from ordinary source consumption. Omitting the triplet preserves prior output bytes.

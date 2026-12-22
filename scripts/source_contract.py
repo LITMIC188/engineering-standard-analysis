@@ -173,12 +173,17 @@ def _validate_stage_record(record: dict[str, Any], stage_dir: Path) -> dict[str,
         required.update(f"pages/page-{page:04d}.png" for page in range(1, page_count + 1))
     elif stage_type == "source_review":
         required = {"coverage-report.json", "cards.json", "preview.md"}
+    elif stage_type == "source_revision":
+        required = {"request.json", "corrections.json", "candidates.json", "inventory.json", "revision-report.json", "preview.md"}
     elif stage_type == "source_advance":
         required = {"machine-snapshot.json", "draft-input.json"}
     else:
         required = set()
     if required - output_hashes.keys():
         raise ContractError("stage_conflict", "Existing stage is missing a required committed artifact.")
+    if stage_type == "source_revision":
+        from source_revision import revalidate_revision
+        revalidate_revision(stage_dir, record, output_hashes)
     return output_hashes
 
 

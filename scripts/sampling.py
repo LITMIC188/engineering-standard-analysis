@@ -61,10 +61,9 @@ def _source_inputs(request: dict[str, Any]) -> dict[str, Any]:
 
     job = validate_workflow_job(Path(request["manifest_path"]))
     candidate_path = resolve_local_path(request["candidate_stage_manifest_path"], require_exists=True)
-    candidate_stage = validate_stage(candidate_path)
-    if candidate_stage["manifest"].get("stage_type") not in {"source_text", "source_ocr"}:
-        raise WorkflowError("wrong_candidate_stage", "Sampling requires a validated source candidate stage.")
-    candidate = load_json(candidate_stage["output_paths"]["candidates.json"])
+    from source_review import _validate_candidate
+    candidate, candidate_outputs, candidate_record = _validate_candidate(candidate_path, job["manifest"])
+    candidate_stage = {"manifest": candidate_record, "output_paths": candidate_outputs}
     if candidate.get("input_kind") == "user_provided" and candidate.get("producer", {}).get("execution_kind") == "controlled_test":
         raise WorkflowError("controlled_test_forbidden", "Controlled-test execution cannot be combined with user-provided source evidence.")
     if any(candidate.get(key) != job["manifest"].get(key) for key in ("job_id", "input_identity", "standard_id", "edition")) or candidate.get("source", {}).get("sha256") != job["manifest"]["source_sha256"]:
