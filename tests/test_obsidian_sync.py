@@ -337,6 +337,49 @@ class TestObsidianSyncCli(unittest.TestCase):
             self.assertEqual(report["decision"], decision)
             self.assertEqual(report["notes"], note)
 
+    def test_readback_prefers_latest_appended_signoff_block(self):
+        self.sync_ok()
+        original = self.overview.read_text(encoding="utf-8")
+        appended = (
+            original
+            + "\nsignoff_decision: approved\n"
+            + "signoff_notes: 保留模板行并在下方追加签核。\n"
+        )
+        self.overview.write_text(appended, encoding="utf-8")
+        result, report = self.readback("--overview", str(self.overview))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["decision"], "approved")
+        self.assertEqual(report["notes"], "保留模板行并在下方追加签核。")
+
+    def test_large_scan_page_list_is_summarized_compactly(self):
+        page_image = self.work / "page-003.png"
+        page_image.write_bytes(b"\x89PNG fake page image")
+        manifest_path = self.write_json(
+            {
+                "source_pdf": "ISO-10524-1.pdf",
+                "page_count": 15,
+                "scan_pages": list(range(1, 16)),
+                "pages": [
+                    {
+                        "pdf_page": p,
+                        "char_count": 0,
+                        "is_scan_page": True,
+                        "text": "",
+                        "image_path": f"pages/page-{p:03d}.png",
+                    }
+                    for p in range(1, 16)
+                ],
+            },
+            "large-manifest.json",
+        )
+        bundle = make_bundle(attachments=[str(page_image)])
+        report = self.sync_ok(bundle, "--manifest", str(manifest_path))
+        self.assertEqual(report["scan_page_count"], 15)
+        overview = self.overview.read_text(encoding="utf-8")
+        self.assertIn("共 15 页扫描页（PDF 第 1–15 页）", overview)
+        self.assertIn("![[assets/page-003.png]]", overview)
+        self.assertNotIn("PDF 第 14 页（扫描页）", overview)
+
     def test_readback_illegal_decision_and_missing_file_fail(self):
         self.sync_ok()
         edited = self.overview.read_text(encoding="utf-8").replace(

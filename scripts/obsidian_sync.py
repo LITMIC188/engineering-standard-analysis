@@ -395,6 +395,22 @@ def _resolve_attachments(bundle, bundle_path):
     return attachments
 
 
+def _format_page_ranges(pages):
+    """把递增整数页码压缩为紧凑区间文本（如 1–40 或 1–5、8、10–12）。"""
+    if not pages:
+        return ""
+    ranges = []
+    start = prev = pages[0]
+    for page in pages[1:]:
+        if page == prev + 1:
+            prev = page
+        else:
+            ranges.append(f"{start}–{prev}" if start != prev else str(start))
+            start = prev = page
+    ranges.append(f"{start}–{prev}" if start != prev else str(start))
+    return "、".join(ranges)
+
+
 def _render_overview(
     standard_id, title, language, source_pdf, warnings, scan_pages,
     package_links, has_test_plan_audit, attachment_names,
@@ -413,9 +429,27 @@ def _render_overview(
         lines.append("- 无参数硬校验告警。")
     lines.extend(["", "## 扫描页清单", ""])
     if scan_pages:
-        lines.extend(
-            _format_scan_page(entry, attachment_names) for entry in scan_pages
-        )
+        if len(scan_pages) > 10:
+            numeric_pages = [
+                e["pdf_page"] for e in scan_pages if isinstance(e.get("pdf_page"), int)
+            ]
+            summary = f"- 共 {len(scan_pages)} 页扫描页"
+            if numeric_pages:
+                summary += f"（PDF 第 {_format_page_ranges(numeric_pages)} 页）"
+            attached = [
+                e for e in scan_pages
+                if e.get("image_path") and Path(str(e["image_path"])).name in attachment_names
+            ]
+            if attached:
+                summary += f"，其中已附 {len(attached)} 张核心原图："
+            lines.append(summary)
+            lines.extend(
+                _format_scan_page(entry, attachment_names) for entry in attached
+            )
+        else:
+            lines.extend(
+                _format_scan_page(entry, attachment_names) for entry in scan_pages
+            )
     else:
         lines.append("- 无扫描页。")
     lines.extend(["", "## 审核文件", ""])
@@ -703,7 +737,7 @@ def _signoff_section(text):
 
 
 def _find_field(text, keys):
-    """在文本中找 ``key: value`` 行，返回 (value, 该行之后的行列表) 或 None。"""
+    """在文本中找 ``key: value`` 行，返回最后一条（最新）匹配的 (value, 后续行列表) 或 None。"""
     lines = text.splitlines()
     pattern = re.compile(
         r"^\s*(?:[-*]\s*)?(?:"
@@ -711,11 +745,12 @@ def _find_field(text, keys):
         + r")\s*[:：]\s*(.*?)\s*$",
         flags=re.IGNORECASE,
     )
+    matched = None
     for index, line in enumerate(lines):
         match = pattern.match(line)
         if match:
-            return match.group(1), lines[index + 1:]
-    return None
+            matched = (match.group(1), lines[index + 1:])
+    return matched
 
 
 def _normalize_decision(raw, label):
